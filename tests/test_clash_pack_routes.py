@@ -44,9 +44,9 @@ class PackRoutesTests(unittest.TestCase):
             raise SystemExit(status)
         return output.getvalue()
 
-    def add(self):
+    def add(self, *arguments):
         self.command("add", "sample", "--password", "synthetic-self", "--port", "13443",
-                     "--token", "synthetic-token", "--expire", "2099-12-31")
+                     "--token", "synthetic-token", "--expire", "2099-12-31", *arguments)
 
     def enable_static(self):
         self.command("defaults", "--static-strategy", "on", "--static-proxy-add",
@@ -58,10 +58,12 @@ class PackRoutesTests(unittest.TestCase):
     def pack_routes(self, *arguments):
         return dict(line.split("=", 1) for line in self.command("pack-routes", *arguments).splitlines())
 
-    def domain_target(self, config, host):
+    def domain_target(self, config, host, *, require_domain_rule=False):
         """按 Clash 首条命中语义判断生成配置里的域名规则."""
         for rule in config["rules"]:
             kind, value, *parts = rule.split(",")
+            if require_domain_rule and kind in ("GEOIP", "GEOSITE", "RULE-SET", "MATCH"):
+                self.fail(f"{host} 未在 {rule} 之前命中明确域名规则")
             if kind == "MATCH":
                 return value
             if (kind == "DOMAIN" and host == value
@@ -122,6 +124,68 @@ class PackRoutesTests(unittest.TestCase):
         self.assertEqual(groups["高速"], ["VPS 节点"])
         self.assertEqual(self.domain_target(config, "gemini.google.com"), "代理")
         self.assertEqual(self.domain_target(config, "api.github.com"), "高速")
+
+    def test_development_downloads_follow_subscription_route(self):
+        self.enable_static()
+        self.add()
+        self.command("add", "inherited", "--token", "inherited-token", "--port", "13444",
+                     "--expire", "2099-12-31")
+        template = clash.load_yaml(str(self.base / "template.yaml"))
+        template["rules"][:0] = ["DOMAIN,excluded.aws.cdn.hf.co,DIRECT",
+                                 "DOMAIN,blocked.us.gcp.cdn.hf.co,REJECT"]
+        clash.dump_yaml(str(self.base / "template.yaml"), template)
+        self.command("render", "--all")
+        other = self.base / "output/inherited-token/clash.yaml"
+        downloads = (
+            "registry.npmjs.org", "pypi.org", "files.pythonhosted.org", "download.pytorch.org",
+            "cas-server.xethub.hf.co", "cas-server.xethub-eu.hf.co",
+            "transfer.xethub.hf.co", "transfer.xethub-eu.hf.co",
+            "cdn-lfs.hf.co", "cdn-lfs-us-1.hf.co", "cdn-lfs-eu-1.hf.co",
+            "us.aws.cdn.hf.co", "eu.aws.cdn.hf.co", "b2.us.gcp.cdn.hf.co",
+        )
+        controls = {
+            "api.openai.com": "静态IP", "huggingface.co": "代理", "hf.co": "代理",
+            "router.huggingface.co": "代理", "api-inference.huggingface.co": "代理",
+            "www.npmjs.com": "代理", "www.python.org": "代理", "pytorch.org": "代理",
+            "registry.npmjs.org.example.net": "代理",
+            "excluded.aws.cdn.hf.co": "DIRECT", "blocked.us.gcp.cdn.hf.co": "REJECT",
+        }
+        for selection, target in ((None, "高速"), ("default", "代理"), ("static", "静态IP")):
+            if selection:
+                self.command("pack-routes", "--name", "sample", "--set", "dev", selection)
+                self.command("pack-routes", "--apply")
+            config = self.config()
+            self.assertEqual(self.domain_target(clash.load_yaml(str(other)), "registry.npmjs.org",
+                                                require_domain_rule=True), "高速")
+            for host in downloads:
+                with self.subTest(selection=selection, host=host):
+                    self.assertEqual(self.domain_target(config, host, require_domain_rule=True), target)
+            for host, route in controls.items():
+                with self.subTest(selection=selection, host=host):
+                    self.assertEqual(self.domain_target(config, host), route)
+
+    def test_unavailable_speed_never_creates_a_group_for_downloads(self):
+        self.add("--speed-group", "off")
+        self.command("render", "--name", "sample")
+
+        def check_downloads():
+            config = self.config()
+            for group in config["proxy-groups"]:
+                self.assertNotEqual(group["name"], "高速")
+                self.assertNotIn("高速", group["proxies"])
+            self.assertFalse(any(rule.split(",")[-1] == "高速" for rule in config["rules"]))
+            for host in ("registry.npmjs.org", "files.pythonhosted.org", "transfer.xethub.hf.co"):
+                self.assertEqual(self.domain_target(config, host, require_domain_rule=True), "代理")
+
+        check_downloads()
+        # 模拟升级前尚未登记开通状态, 已有发布文件没有高速组的订阅.
+        subs = clash.read_subs(str(self.base))
+        del clash.find_sub(subs, "sample")["speed_group"]
+        clash.write_subs(str(self.base), subs)
+        for args in (("pack-routes", "--name", "sample", "--apply"), ("render", "--all")):
+            with self.subTest(args=args):
+                self.command(*args)
+                check_downloads()
 
     def test_cli_writes_rerenders_and_restores_inheritance(self):
         self.enable_static()

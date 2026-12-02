@@ -78,6 +78,14 @@ PACK_DEFAULTS = {
     "dev": "speed", "banking": "default", "social": "default",
 }
 PACK_GROUPS = {"static": "静态IP", "speed": "高速"}
+# 下载专用域名即使选择默认也显式指向主组, 先于模板的地域与通配规则.
+DEV_DOWNLOAD_DOMAINS = {
+    "DOMAIN": ("registry.npmjs.org", "pypi.org", "files.pythonhosted.org", "download.pytorch.org",
+               "cas-server.xethub.hf.co", "cas-server.xethub-eu.hf.co",
+               "transfer.xethub.hf.co", "transfer.xethub-eu.hf.co",
+               "cdn-lfs.hf.co", "cdn-lfs-us-1.hf.co", "cdn-lfs-eu-1.hf.co"),
+    "DOMAIN-SUFFIX": ("aws.cdn.hf.co", "us.gcp.cdn.hf.co"),
+}
 # 先匹配明确的域名和后缀, 再处理包内的宽泛关键词.
 PACK_DOMAINS = {
     "ai": {
@@ -514,20 +522,27 @@ def resolve_pack_routes(sub, defs):
 
 def apply_pack_rules(tpl, routes, custom, has_static):
     """将有效的具体域名、关键词插入原模板代理规则之前, 保留显式排除及原兜底."""
+    primary = tpl["proxy-groups"][0]["name"]
+    available = {g["name"] for g in tpl["proxy-groups"]}
+    if not has_static:
+        available.discard("静态IP")
     rules = []
     for kind in ("DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD"):
         if kind == "DOMAIN-KEYWORD" and has_static:
             rules.extend(f"DOMAIN-KEYWORD,{kw},静态IP" for kw in dict.fromkeys(custom))
         for pack, target in routes.items():
-            if target == "default" or (target == "static" and not has_static):
-                continue
-            for domain in PACK_DOMAINS[pack].get(kind, ()):
-                rules.append(f"{kind},{domain},{PACK_GROUPS[target]}")
+            group = PACK_GROUPS.get(target)
+            if pack == "dev":
+                download_target = group if group in available else primary
+                for domain in DEV_DOWNLOAD_DOMAINS.get(kind, ()):
+                    rules.append(f"{kind},{domain},{download_target}")
+            if group in available:
+                for domain in PACK_DOMAINS[pack].get(kind, ()):
+                    rules.append(f"{kind},{domain},{group}")
     if not rules:
         return
 
     original = tpl.get("rules", [])
-    primary = tpl["proxy-groups"][0]["name"]
     # 主组中已指定精确域名的站点例外保留在原处. 比如 Apple Store 应先于 apple.com 直连.
     domains = {rule.split(",")[1] for rule in rules}
     for index, rule in enumerate(original):
@@ -1561,6 +1576,8 @@ def apply_fields(sub, args, defs, creating, all_subs):
         sub["expire"] = args.expire
     if args.interval is not None:
         sub["update_interval_hours"] = int(args.interval)
+    if args.speed_group is not None:
+        sub["speed_group"] = args.speed_group
     if getattr(args, "password", None) is not None:
         if not args.password:
             raise SystemExit("password 不能为空")
@@ -1899,7 +1916,24 @@ def subscription_expired(sub):
         return False
 
 
-def update_pack_groups(config, routes):
+def speed_group_enabled(base, sub, published=None):
+    """显式设置优先. 旧订阅沿用已发布组, 首次生成沿用原有开组默认."""
+    if "speed_group" in sub:
+        setting = sub["speed_group"]
+        if setting not in ("on", "off"):
+            raise SystemExit("subs.yaml 的 speed_group 必须为 on 或 off")
+        return setting == "on"
+    if published is None:
+        dest = output_path(base, sub)
+        if not os.path.exists(dest):
+            return True
+        published = load_yaml(dest)
+    if not isinstance(published, dict) or not isinstance(published.get("proxy-groups"), list):
+        raise SystemExit("已发布订阅缺少选择组列表, 无法判断高速组状态")
+    return any(group["name"] == "高速" for group in published["proxy-groups"])
+
+
+def update_pack_groups(config, routes, with_speed):
     """复用已生成的子组, 更新高速选择项和静态包说明. 返回实际的静态组可用性."""
     groups = config["proxy-groups"]
     by_name = {g["name"]: g for g in groups}
@@ -1914,13 +1948,18 @@ def update_pack_groups(config, routes):
         speed = by_name["高速"]
         if speed.get("type") != "select" or not set(speed["proxies"]).issubset(exits):
             raise SystemExit("现有「高速」组与内置服务包选择组冲突")
-        speed["proxies"] = exits
-    else:
+        if with_speed:
+            speed["proxies"] = exits
+        else:
+            groups.remove(speed)
+    elif with_speed:
         groups.append(_FlowMap({"name": "高速", "type": "select", "proxies": exits}))
     choices = main["proxies"]
-    if "高速" not in choices:
+    if with_speed and "高速" not in choices:
         choices.insert(choices.index("DIRECT") if "DIRECT" in choices else len(choices), "高速")
-    if "外购" in by_name:
+    elif not with_speed and "高速" in choices:
+        choices.remove("高速")
+    if with_speed and "外购" in by_name:
         external = by_name["外购"]
         groups.remove(external)
         groups.append(external)
@@ -2144,7 +2183,7 @@ def build_subscription(base, sub, defs):
         }))
     if external_names:
         groups.append(_FlowMap({"name": "外购", "type": "select", "proxies": ["DIRECT"] + external_names}))
-    update_pack_groups(tpl, routes)
+    update_pack_groups(tpl, routes, speed_group_enabled(base, sub))
     apply_pack_rules(tpl, routes, custom, bool(static_node_names))
     extra_parts = []
     if external:
@@ -2265,7 +2304,8 @@ def cmd_pack_routes(args):
             config["proxies"] = [_FlowMap(proxy) for proxy in config["proxies"]]
             config["proxy-groups"] = [_FlowMap(group) for group in config["proxy-groups"]]
             routes = resolve_pack_routes(sub, defs)
-            available = update_pack_groups(config, routes) and has_static_group(sub, defs)
+            with_speed = speed_group_enabled(base, sub, config)
+            available = update_pack_groups(config, routes, with_speed) and has_static_group(sub, defs)
             config["rules"] = template["rules"]
             custom = sub.get("static_custom_keywords", defs["static_custom_keywords"])
             apply_pack_rules(config, routes, custom, available)
@@ -2813,6 +2853,7 @@ def build_parser():
     a.add_argument("--expire")
     a.add_argument("--interval", type=int)
     a.add_argument("--token")
+    a.add_argument("--speed-group", choices=("on", "off"), help="开通或关闭该订阅的高速选择组")
     a.add_argument("--password")
     a.add_argument("--port", type=int)
     a.add_argument("--external-url", dest="external_url",
@@ -2831,6 +2872,7 @@ def build_parser():
     e = sub.add_parser("edit")
     e.add_argument("name")
     e.add_argument("--rename")
+    e.add_argument("--speed-group", choices=("on", "off"), help="开通或关闭该订阅的高速选择组")
     e.add_argument("--traffic-gb", dest="traffic_gb", type=int)
     e.add_argument("--reset-day", dest="reset_day", type=int)
     e.add_argument("--expire")

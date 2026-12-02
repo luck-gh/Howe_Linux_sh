@@ -156,6 +156,21 @@ python3 ai_stack/doc/clash_subs.py --base /path/to/candidate-clash render --all
 选「默认代理」的包沿用模板规则。
 选「静态 IP」但订阅没有可用静态组时, 该包也沿用模板规则。
 
+开发包保留 GitHub 的现有分流，并为以下下载服务生成独立规则。
+
+| 用途 | 精确域名或下载专用后缀 |
+|---|---|
+| npm 软件源 | `registry.npmjs.org` |
+| pip 软件索引与安装文件 | `pypi.org`、`files.pythonhosted.org` |
+| PyTorch CPU / CUDA 等 wheel | `download.pytorch.org` |
+| Hugging Face Xet | `cas-server.xethub.hf.co`、`cas-server.xethub-eu.hf.co`、`transfer.xethub.hf.co`、`transfer.xethub-eu.hf.co` |
+| Hugging Face LFS | `cdn-lfs.hf.co`、`cdn-lfs-us-1.hf.co`、`cdn-lfs-eu-1.hf.co` |
+| Hugging Face CDN | 后缀 `aws.cdn.hf.co`、`us.gcp.cdn.hf.co`，包含各自的区域子域 |
+
+这些下载规则采用本订阅的开发包出口。选择默认或所选组不可用时，下载走订阅主代理组，先于地域与兜底规则匹配。模板中优先的直连和拒绝例外仍生效。`pip install openai` 的索引和 wheel 走开发包，运行时访问 `api.openai.com` 走原有 AI 分流。Hugging Face 网页、登录、Hub 元数据与在线推理沿用原规则。Xet 的 CAS 域名同时承载上传和下载，两种请求共用该域名的出口。[Hugging Face 下载说明](https://huggingface.co/docs/hub/models-downloading#downloading-behind-a-proxy-or-firewall) · [官方域名清单](https://huggingface.co/.well-known/meta.json)
+
+订阅管理的 `add` 和 `edit` 支持 `--speed-group off` 或 `--speed-group on`。未显式设置的已有订阅沿用已发布的高速组状态；首次生成的新订阅沿用原有开组默认值。
+
 在已部署目录中可用同一入口查询和发布客户端配置。
 
 ```bash

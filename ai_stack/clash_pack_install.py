@@ -32,9 +32,8 @@ def replace_file(source, dest):
         scratch.unlink(missing_ok=True)
 
 
-def verify_output(original, candidate, core, core_dir):
-    """核对订阅边界、分组和实际内核解析. 客户端节点只允许静态包说明改名."""
-    before, after = (yaml.safe_load(p.read_bytes()) for p in (original, candidate))
+def verify_pack_layout(before, after, groups):
+    """核对初始化服务包时允许修改的节点说明与出口组."""
     proxies_before, proxies_after = (doc.pop("proxies") for doc in (before, after))
     if len(proxies_before) != len(proxies_after):
         raise ValueError("候选配置改变了节点数量")
@@ -44,16 +43,27 @@ def verify_output(original, candidate, core, core_dir):
             new.pop("name")
         if old != new:
             raise ValueError("候选配置改变了节点定义")
-    for doc in (before, after):
-        doc.pop("rules")
     before.pop("proxy-groups")
-    groups = {g["name"]: g for g in after.pop("proxy-groups")}
+    after.pop("proxy-groups")
     expected = ["VPS 节点"] + [name for name in ("静态IP", "外购") if name in groups]
     if groups["高速"]["proxies"] != expected or before != after:
         raise ValueError("高速组候选或订阅配置边界校验失败")
+
+
+def verify_output(original, candidate, core, core_dir, rules_only):
+    """逐份核对允许变动的字段, 并用 Mihomo 解析候选配置."""
+    before, after = (yaml.safe_load(p.read_bytes()) for p in (original, candidate))
+    rules_changed = before.pop("rules") != after.pop("rules")
+    groups = {g["name"]: g for g in after["proxy-groups"]}
+    if rules_only:
+        # 规范化后比较保留 YAML 类型, 避免把 true 与 1 等值看待.
+        if yaml.safe_dump(before) != yaml.safe_dump(after):
+            raise ValueError("仅规则发布的候选改变了 rules 以外的字段")
+    else:
+        verify_pack_layout(before, after, groups)
     subprocess.run([core, "-t", "-d", core_dir, "-f", candidate], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return "静态IP" in groups, "外购" in groups
+    return "静态IP" in groups, "外购" in groups, rules_changed
 
 
 def install(args):
@@ -67,6 +77,8 @@ def install(args):
     expected = json.loads(args.baseline.read_text())
     if [digest(path) for path, _ in changes] != expected:
         raise ValueError("服务器源码与已核对基线不一致")
+    if args.rules_only and digest(menu) != expected[0]:
+        raise ValueError("仅规则发布要求菜单候选与线上菜单完全相同")
     subprocess.run(["bash", "-n", menu], check=True)
     args.backups.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="pack-candidate-", dir=args.backups) as tmp:
@@ -91,13 +103,21 @@ def install(args):
             raise ValueError("没有可发布的已登记订阅")
         subprocess.run([sys.executable, generator, "--base", stage, "pack-routes", "--apply"],
                        check=True, stdout=subprocess.DEVNULL)
-        counts = [verify_output(old, new, args.core, args.core_dir) for old, new in outputs]
-        print(f"CHECKED={len(counts)} STATIC={sum(x for x, _ in counts)} EXTERNAL={sum(y for _, y in counts)}", flush=True)
+        counts = [verify_output(old, new, args.core, args.core_dir, args.rules_only) for old, new in outputs]
+        print(f"CHECKED={len(counts)} STATIC={sum(x for x, _, _ in counts)} "
+              f"EXTERNAL={sum(y for _, y, _ in counts)}", flush=True)
+        if args.rules_only:
+            changes = [(dest, src) for dest, src in changes[1:] if originals[dest] != digest(src)]
+            outputs = [pair for pair, (_, _, changed) in zip(outputs, counts) if changed]
+            print(f"CHANGED_GENERATORS={len(changes)} CHANGED_SUBSCRIPTIONS={len(outputs)}", flush=True)
         if not args.publish:
             return
         changes.extend(outputs)
         if any(digest(path) != value for path, value in (originals | inputs).items()):
             raise ValueError("准备期间线上配置或源码已改变, 请重新核对")
+        if not changes:
+            print("PUBLISHED=0 BACKUP=none")
+            return
         backup = Path(tempfile.mkdtemp(prefix="pack-before-", dir=args.backups))
         for i, (dest, _) in enumerate(changes):
             shutil.copyfile(dest, backup / str(i))
@@ -123,12 +143,19 @@ def main():
     parser.add_argument("--backups", type=Path, required=True)
     parser.add_argument("--core", type=Path, required=True)
     parser.add_argument("--core-dir", type=Path, required=True)
+    parser.add_argument("--rules-only", action="store_true",
+                        help="仅发布生成器和规则已变化的订阅, 保留节点、分组及其他字段")
     parser.add_argument("--publish", action="store_true", help="验证通过后发布, 默认只验证")
     args = parser.parse_args()
     os.umask(0o077)
     with open("/run/clash_subs.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        install(args)
+        directory = os.open(args.base, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            install(args)
+        finally:
+            os.close(directory)
 
 
 if __name__ == "__main__":
