@@ -39,6 +39,7 @@ Clash 订阅管理 + 渲染工具
           [--external-name-prefix STR]
           [--base DIR]                         查看 / 修改默认值
   render [--name NAME | --all] [--base DIR]    渲染订阅
+  pack-routes [--name NAME] [--set PACK TARGET | --apply] 查询或发布客户端服务包分流
   caddy-blocks --host HOST [--base DIR]        输出 Caddy handle_path 块
   sing-box-inbounds --tls-cert F --tls-key F
           --server-name S [--base DIR]         输出 sing-box inbounds[] (多 anytls)
@@ -62,6 +63,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -71,6 +73,33 @@ import yaml
 
 
 # ─── 默认值 ────────────────────────────────────────────────────────
+PACK_DEFAULTS = {
+    "ai": "static", "ip": "static", "streaming": "speed",
+    "dev": "speed", "banking": "default", "social": "default",
+}
+PACK_GROUPS = {"static": "静态IP", "speed": "高速"}
+# 先匹配明确的域名和后缀, 再处理包内的宽泛关键词.
+PACK_DOMAINS = {
+    "ai": {
+        "DOMAIN": ("api.x.ai", "gemini.google.com", "aistudio.google.com",
+                   "generativelanguage.googleapis.com", "cloudcode-pa.googleapis.com",
+                   "daily-cloudcode-pa.googleapis.com"),
+        "DOMAIN-SUFFIX": ("oaistatic.com", "oaiusercontent.com", "grok.com", "antigravity.google"),
+        "DOMAIN-KEYWORD": ("openai", "anthropic", "claude", "chatgpt", "perplexity"),
+    },
+    "streaming": {
+        "DOMAIN": ("youtubei.googleapis.com", "youtube.googleapis.com"),
+        "DOMAIN-SUFFIX": ("youtube.com", "youtu.be", "youtube-nocookie.com", "ytimg.com",
+                          "googlevideo.com", "nflxvideo.net", "nflximg.net"),
+        "DOMAIN-KEYWORD": ("netflix", "disneyplus", "hulu", "primevideo", "spotify"),
+    },
+    "dev": {"DOMAIN-SUFFIX": ("github.com", "githubusercontent.com", "githubassets.com",
+                              "ghcr.io", "github.dev")},
+    "banking": {"DOMAIN-KEYWORD": ("paypal", "wise", "stripe")},
+    "social": {"DOMAIN-KEYWORD": ("twitter", "facebook", "instagram")},
+    "ip": {"DOMAIN-KEYWORD": ("ippure", "ipapi", "ipinfo", "myip", "ip.sb", "ipify",
+                              "icanhazip", "ifconfig.me", "ipchaxun", "whatismyip")},
+}
 BUILTIN_DEFAULTS = {
     "traffic_gb": 100,
     "reset_day": 1,
@@ -105,8 +134,7 @@ BUILTIN_DEFAULTS = {
     #       + 静态节点 + DIRECT）；rules 头部注入 DOMAIN-KEYWORD,xxx,静态IP
     #       关键词命中后由用户在该组里手选目标节点决定走 VPS / 外购 / 静态
     "static_strategy": "off",
-    # on 模式下走静态 IP 的预设服务包（包名见 STATIC_SERVICE_PACKS）
-    "static_service_packs": [],
+    "pack_routes": PACK_DEFAULTS,
     # on 模式下额外的 DOMAIN-KEYWORD 白名单
     "static_custom_keywords": [],
     # 静态 IP 子组节点显示前缀
@@ -146,21 +174,6 @@ REFRESH_MODES = ("interval", "daily", "off")
 INT_DEFAULT_KEYS = {
     "traffic_gb", "reset_day", "expire_days", "update_interval_hours",
     "stats_refresh_minutes", "port_min", "port_max", "ip_quality_cache_hours",
-}
-
-# 静态 IP 字段（list[str|dict] 型，CLI 用逗号或 YAML 文本传入）
-LIST_DEFAULT_KEYS = {
-    "static_proxies", "static_service_packs", "static_custom_keywords",
-}
-
-# on 模式下的预设服务包：包名 → DOMAIN-KEYWORD 列表
-STATIC_SERVICE_PACKS = {
-    "ai":        ["openai", "anthropic", "claude", "chatgpt", "perplexity", "googleapis"],
-    "streaming": ["netflix", "disneyplus", "hulu", "primevideo", "spotify"],
-    "banking":   ["paypal", "wise", "stripe"],
-    "social":    ["twitter", "facebook", "instagram"],
-    "ip":        ["ippure", "ipapi", "ipinfo", "myip", "ip.sb", "ipify",
-                  "icanhazip", "ifconfig.me", "ipchaxun", "whatismyip"],
 }
 
 STATIC_STRATEGIES = ("off", "on")
@@ -484,23 +497,51 @@ def resolve_static_strategy(sub, defs):
     return "off"
 
 
-def resolve_static_keywords(sub, defs):
-    """合并预设服务包关键词 + 自定义关键词，去重保序。"""
-    packs = sub.get("static_service_packs") if "static_service_packs" in sub else defs.get("static_service_packs")
-    custom = sub.get("static_custom_keywords") if "static_custom_keywords" in sub else defs.get("static_custom_keywords")
-    out = []
-    seen = set()
-    for pack in (packs or []):
-        for kw in STATIC_SERVICE_PACKS.get(str(pack).strip().lower(), []):
-            if kw not in seen:
-                seen.add(kw)
-                out.append(kw)
-    for kw in (custom or []):
-        kw = str(kw).strip()
-        if kw and kw not in seen:
-            seen.add(kw)
-            out.append(kw)
-    return out
+def pack_settings(config):
+    """读取外部 YAML 的逐包覆盖值, 缺键表示继承."""
+    routes = config.get("pack_routes", {})
+    if not isinstance(routes, dict):
+        raise SystemExit("pack_routes 必须是服务包到目标的映射")
+    for pack, target in routes.items():
+        if pack not in PACK_DEFAULTS or target not in ("default", "speed", "static"):
+            raise SystemExit("pack_routes 含有未知服务包或分流目标")
+    return routes
+
+
+def resolve_pack_routes(sub, defs):
+    return {**PACK_DEFAULTS, **pack_settings(defs), **pack_settings(sub)}
+
+
+def apply_pack_rules(tpl, routes, custom, has_static):
+    """将有效的具体域名、关键词插入原模板代理规则之前, 保留显式排除及原兜底."""
+    rules = []
+    for kind in ("DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD"):
+        if kind == "DOMAIN-KEYWORD" and has_static:
+            rules.extend(f"DOMAIN-KEYWORD,{kw},静态IP" for kw in dict.fromkeys(custom))
+        for pack, target in routes.items():
+            if target == "default" or (target == "static" and not has_static):
+                continue
+            for domain in PACK_DOMAINS[pack].get(kind, ()):
+                rules.append(f"{kind},{domain},{PACK_GROUPS[target]}")
+    if not rules:
+        return
+
+    original = tpl.get("rules", [])
+    primary = tpl["proxy-groups"][0]["name"]
+    # 主组中已指定精确域名的站点例外保留在原处. 比如 Apple Store 应先于 apple.com 直连.
+    domains = {rule.split(",")[1] for rule in rules}
+    for index, rule in enumerate(original):
+        parts = [part.strip() for part in rule.split(",")]
+        if parts[0] in ("MATCH", "GEOIP", "GEOSITE", "RULE-SET") or (
+            parts[-1] == primary and parts[0].startswith("DOMAIN") and
+            (parts[0] == "DOMAIN-KEYWORD" or any(
+                domain == parts[1] or domain.endswith("." + parts[1]) for domain in domains))
+        ):
+            break
+    else:
+        index = len(original)
+
+    tpl["rules"] = original[:index] + list(dict.fromkeys(rules)) + original[index:]
 
 
 def resolve_static_name_prefix(defs):
@@ -1194,13 +1235,13 @@ def paths(base):
 def load_yaml(path, default=None):
     if not os.path.exists(path):
         return default if default is not None else {}
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         return yaml.safe_load(f) or (default if default is not None else {})
 
 
 def dump_yaml(path, data):
     tmp = path + ".tmp"
-    with open(tmp, "w") as f:
+    with open(tmp, "w", encoding="utf-8") as f:
         yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False, default_flow_style=False, width=4096)
     os.replace(tmp, path)
 
@@ -1210,7 +1251,7 @@ def _read_config_section(path, key, expected_type):
     # 已存在的外部配置须声明正确结构; 缺文件保留 init 的首次安装路径.
     if not os.path.exists(path):
         return expected_type()
-    with open(path) as stream:
+    with open(path, encoding="utf-8") as stream:
         data = yaml.safe_load(stream)
     if not isinstance(data, dict) or key not in data or not isinstance(data[key], expected_type):
         raise SystemExit(f"{os.path.basename(path)} 必须包含 {key} {expected_type.__name__}")
@@ -1425,10 +1466,9 @@ def fmt_sub(s, defs=None):
             static_lines.append(f"        [{i}] {p['server']}:{p['port']} user={user}")
     else:
         static_lines.append("        (无资源)")
-    # 服务包 / 关键词（仅 on 模式生效，但都展示）
-    packs = s.get("static_service_packs") if "static_service_packs" in s else (defs or {}).get("static_service_packs") or []
     kws = s.get("static_custom_keywords") if "static_custom_keywords" in s else (defs or {}).get("static_custom_keywords") or []
-    static_lines.append(f"      静态 IP 服务包: {','.join(packs) if packs else '(无)'}")
+    routes = resolve_pack_routes(s, defs or {})
+    static_lines.append("      服务包分流: " + ", ".join(f"{p}={t}" for p, t in routes.items()))
     static_lines.append(f"      静态 IP 关键词: {','.join(kws) if kws else '(无)'}")
     return (
         f"  - {s['name']}\n"
@@ -1555,16 +1595,6 @@ def apply_fields(sub, args, defs, creating, all_subs):
             if v not in STATIC_STRATEGIES:
                 raise SystemExit(f"static_strategy 必须是 {'/'.join(STATIC_STRATEGIES)}")
             sub["static_strategy"] = v
-    if getattr(args, "static_service_packs", None) is not None:
-        v = args.static_service_packs
-        if v == "-":
-            sub.pop("static_service_packs", None)
-        else:
-            packs = [p.strip().lower() for p in v.split(",") if p.strip()]
-            unknown = [p for p in packs if p not in STATIC_SERVICE_PACKS]
-            if unknown:
-                raise SystemExit(f"未知服务包: {', '.join(unknown)}（可选: {', '.join(sorted(STATIC_SERVICE_PACKS))}）")
-            sub["static_service_packs"] = packs
     if getattr(args, "static_custom_keywords", None) is not None:
         v = args.static_custom_keywords
         if v == "-":
@@ -1754,21 +1784,8 @@ def cmd_defaults(args):
         if v not in REFRESH_MODES:
             raise SystemExit(f"refresh_mode 必须是 {'/'.join(REFRESH_MODES)}")
         defs["refresh_mode"] = v
-    # 列表型字段：逗号分隔 → list
-    for key, attr in (
-        ("static_service_packs", "static_service_packs"),
-        ("static_custom_keywords", "static_custom_keywords"),
-    ):
-        v = getattr(args, attr, None)
-        if v is None:
-            continue
-        items = [x.strip() for x in str(v).split(",") if x.strip()]
-        if key == "static_service_packs":
-            unknown = [p for p in items if p.lower() not in STATIC_SERVICE_PACKS]
-            if unknown:
-                raise SystemExit(f"未知服务包: {', '.join(unknown)}（可选: {', '.join(sorted(STATIC_SERVICE_PACKS))}）")
-            items = [p.lower() for p in items]
-        defs[key] = items
+    if args.static_custom_keywords is not None:
+        defs["static_custom_keywords"] = [k.strip() for k in args.static_custom_keywords.split(",") if k.strip()]
         changed = True
     # 静态 IP 资源池（默认值）：blob 解析或增量
     if getattr(args, "static_proxies", None) is not None:
@@ -1873,7 +1890,63 @@ def make_static_proxy(name, sub_password, sub_port, vps_server, sni, skip_cert_v
     })
 
 
-def render_one(base, sub):
+def subscription_expired(sub):
+    if not sub.get("expire"):
+        return False
+    try:
+        return parse_date(sub["expire"]) < date.today()
+    except ValueError:
+        return False
+
+
+def update_pack_groups(config, routes):
+    """复用已生成的子组, 更新高速选择项和静态包说明. 返回实际的静态组可用性."""
+    groups = config["proxy-groups"]
+    by_name = {g["name"]: g for g in groups}
+    if not groups or "VPS 节点" not in by_name:
+        raise SystemExit("订阅缺少 VPS 节点组, 请先使用正常订阅渲染入口")
+    main = groups[0]
+    reserved = ("高速", "VPS 节点", "静态IP", "外购")
+    if main["name"] in reserved or any(p["name"] == "高速" for p in config["proxies"]):
+        raise SystemExit("模板或节点与内置出口组同名")
+    exits = [name for name in ("VPS 节点", "静态IP", "外购") if name in by_name]
+    if "高速" in by_name:
+        speed = by_name["高速"]
+        if speed.get("type") != "select" or not set(speed["proxies"]).issubset(exits):
+            raise SystemExit("现有「高速」组与内置服务包选择组冲突")
+        speed["proxies"] = exits
+    else:
+        groups.append(_FlowMap({"name": "高速", "type": "select", "proxies": exits}))
+    choices = main["proxies"]
+    if "高速" not in choices:
+        choices.insert(choices.index("DIRECT") if "DIRECT" in choices else len(choices), "高速")
+    if "外购" in by_name:
+        external = by_name["外购"]
+        groups.remove(external)
+        groups.append(external)
+        if "外购" in choices:
+            choices.remove("外购")
+            choices.insert(choices.index("高速") + 1, "外购")
+
+    if "静态IP" not in by_name:
+        return False
+    # 仅改服务包说明名称及组内引用; 已订阅的端口、凭据和真实节点保持原值.
+    packs = [key for key, target in routes.items() if target == "static"]
+    prefix = "[静态] 服务包: "
+    label = prefix + (",".join(packs) or "(无)")
+    members = by_name["静态IP"]["proxies"]
+    previous = next((name for name in members if name.startswith(prefix)), None)
+    if previous and previous != label:
+        for proxy in config["proxies"]:
+            if proxy["name"] == previous:
+                proxy["name"] = label
+        for group in groups:
+            if previous in group.get("proxies", ()):
+                group["proxies"] = [label if name == previous else name for name in group["proxies"]]
+    return True
+
+
+def build_subscription(base, sub, defs):
     p = paths(base)
     nodes = load_yaml(p["nodes"]).get("nodes", [])
     if sub.get("nodes"):
@@ -1885,7 +1958,8 @@ def render_one(base, sub):
     if not tpl:
         raise SystemExit("template.yaml 缺失或为空")
 
-    defs = read_defaults(base)
+    routes = resolve_pack_routes(sub, defs)
+    custom = sub.get("static_custom_keywords", defs["static_custom_keywords"])
     # 自动刷新关 (stats_refresh_minutes==0) 且未传 --refresh-quality:
     # 出口 IP 探测 / 评分都优先走缓存,新静态 IP(缓存未命中) 仍会即时探测一次
     try:
@@ -1903,12 +1977,7 @@ def render_one(base, sub):
 
     # 判断套餐状态（基于实时计算，不读 sub['disabled']）
     over_quota = total_bytes > 0 and used >= total_bytes
-    expired = False
-    if sub.get("expire"):
-        try:
-            expired = parse_date(sub["expire"]) < date.today()
-        except ValueError:
-            pass
+    expired = subscription_expired(sub)
 
     head = nodes[0]
     info = []
@@ -1998,13 +2067,10 @@ def render_one(base, sub):
     # 服务包列表 / 关键词列表，无内容时显示 (无)。
     static_info_nodes = []
     if static_nodes:
-        packs_for_info = sub.get("static_service_packs") if "static_service_packs" in sub \
-                         else (defs or {}).get("static_service_packs") or []
-        custom_for_info = sub.get("static_custom_keywords") if "static_custom_keywords" in sub \
-                          else (defs or {}).get("static_custom_keywords") or []
+        packs_for_info = [pack for pack, target in routes.items() if target == "static"]
         info_lines = [
             f"[静态] 服务包: {','.join(packs_for_info) if packs_for_info else '(无)'}",
-            f"[静态] 关键词: {','.join(custom_for_info) if custom_for_info else '(无)'}",
+            f"[静态] 关键词: {','.join(custom) if custom else '(无)'}",
         ]
         for ln in info_lines:
             static_info_nodes.append(make_static_proxy(
@@ -2028,6 +2094,8 @@ def render_one(base, sub):
         groups = [_FlowMap({"name": "代理", "type": "select"})]
         tpl["proxy-groups"] = groups
     first = groups[0]
+    if any(g["name"] == "高速" for g in groups) or any(p["name"] == "高速" for p in proxies):
+        raise SystemExit("模板或节点与服务包选择组「高速」同名")
     # REJECT 保留在前（拦截用），DIRECT 移到末尾（避免 Shadowrocket 默认选直连）
     keep_front = [x for x in (first.get("proxies") or []) if x == "REJECT"]
     keep_back  = [x for x in (first.get("proxies") or []) if x == "DIRECT"]
@@ -2050,9 +2118,7 @@ def render_one(base, sub):
     groups[:] = [_FlowMap(g) if not isinstance(g, _FlowMap) else g for g in groups]
     first = groups[0]
 
-    # 主组 entries 顺序：
-    #   off / 无静态资源 → [VPS 节点]
-    #   on               → [VPS 节点, 静态IP, 外购?]   （默认仍以 VPS 优先）
+    # 高速和主组共享出口选择, 高速本身不回指主组.
     sub_entries = ["VPS 节点"]
     if static_node_names:
         sub_entries.append("静态IP")
@@ -2078,26 +2144,146 @@ def render_one(base, sub):
         }))
     if external_names:
         groups.append(_FlowMap({"name": "外购", "type": "select", "proxies": ["DIRECT"] + external_names}))
-
-    # ── on 模式：在 rules 头部注入 DOMAIN-KEYWORD,xxx,静态IP ─────────────
-    if static_node_names:
-        keywords = resolve_static_keywords(sub, defs)
-        if keywords:
-            existing_rules = list(tpl.get("rules") or [])
-            injected = [f"DOMAIN-KEYWORD,{kw},静态IP" for kw in keywords]
-            tpl["rules"] = injected + existing_rules
-
-    out_dir = os.path.join(p["output"], sub["token"])
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, "clash.yaml")
-    dump_yaml(out_path, tpl)
+    update_pack_groups(tpl, routes)
+    apply_pack_rules(tpl, routes, custom, bool(static_node_names))
     extra_parts = []
     if external:
         extra_parts.append(f"外购 {len(external)}")
     if static_nodes:
         extra_parts.append(f"静态 IP {len(static_nodes)}/{static_strategy}")
     extra = (", " + ", ".join(extra_parts)) if extra_parts else ""
-    print(f"rendered: {sub['name']} → {out_path} ({len(real)} 节点{extra}, port={sub_port})")
+    return tpl, f"{len(real)} 节点{extra}, port={sub_port}"
+
+
+def output_path(base, sub):
+    token = sub["token"]
+    if not isinstance(token, str) or token in ("", ".", "..") or "/" in token or "\\" in token or ":" in token:
+        raise SystemExit("订阅 token 必须是单个目录名")
+    return os.path.join(paths(base)["output"], token, "clash.yaml")
+
+
+def render_one(base, sub):
+    tpl, summary = build_subscription(base, sub, read_defaults(base))
+    path = output_path(base, sub)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    dump_yaml(path, tpl)
+    print(f"rendered: {sub['name']} ({summary})")
+
+
+def publish_pack_routes(base, documents):
+    """先生成全部候选文件, 再逐项原子替换; 替换失败时恢复已发布项."""
+    with tempfile.TemporaryDirectory(prefix=".pack-routes-", dir=base) as work:
+        prepared = []
+        for index, (dest, document) in enumerate(documents):
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            candidate = os.path.join(work, f"{index}.new")
+            dump_yaml(candidate, document)
+            backup = None
+            if os.path.exists(dest):
+                backup = os.path.join(work, f"{index}.old")
+                # 同文件系统保留旧 inode, 出错时恢复其内容、属主和权限.
+                os.link(dest, backup)
+                metadata = os.stat(dest)
+                if hasattr(os, "chown"):
+                    os.chown(candidate, metadata.st_uid, metadata.st_gid)
+                os.chmod(candidate, metadata.st_mode)
+            prepared.append((dest, candidate, backup))
+        completed = []
+        try:
+            for dest, candidate, backup in prepared:
+                os.replace(candidate, dest)
+                completed.append((dest, backup))
+        except OSError:
+            for dest, backup in reversed(completed):
+                if backup is None:
+                    os.unlink(dest)
+                else:
+                    os.replace(backup, dest)
+            raise
+
+
+def has_static_group(sub, defs):
+    return (not subscription_expired(sub) and resolve_static_strategy(sub, defs) == "on"
+            and bool(resolve_static_proxies(sub, defs)) and bool(sub.get("static_passwords")))
+
+
+def cmd_pack_routes(args):
+    """查询逐包目标或保存一次修改, 只重新渲染受影响的客户端配置."""
+    base = args.base
+    defs = read_defaults(base)
+    subs = read_subs(base)
+    named = None
+    if args.name is not None:
+        named = find_sub(subs, args.name)
+        if named is None:
+            raise SystemExit(f"未找到订阅: {args.name}")
+    affected = [named] if named is not None else subs
+    settings_document = []
+    if args.set:
+        pack, target = args.set
+        if pack not in PACK_DEFAULTS or target not in ("default", "static", "speed", "inherit"):
+            raise SystemExit("未知服务包或目标; 目标可选 default/static/speed/inherit")
+        if named is None:
+            if target == "inherit":
+                raise SystemExit("全局服务包不能选择 inherit")
+            config_path = paths(base)["defaults"]
+            settings = _read_config_section(config_path, "defaults", dict)
+            settings.pop("static_service_packs", None)
+            config_document = {"defaults": settings}
+            affected = [s for s in subs if pack not in pack_settings(s)]
+        else:
+            settings = named
+            config_path = paths(base)["subs"]
+            config_document = {"subscriptions": subs}
+            affected = [named]
+        overrides = dict(pack_settings(settings))
+        if target == "inherit":
+            overrides.pop(pack, None)
+        else:
+            overrides[pack] = target
+        settings["pack_routes"] = overrides
+        if named is None:
+            defs["pack_routes"] = overrides
+        settings_document.append((config_path, config_document))
+
+    if args.set or args.apply:
+        documents = []
+        template = load_yaml(paths(base)["template"])
+        if affected and not isinstance(template.get("rules"), list):
+            raise SystemExit("template.yaml 缺少规则列表")
+        if any(group.get("name") == "高速" for group in template.get("proxy-groups", ())):
+            raise SystemExit("模板已有同名的高速组, 请核对自定义模板")
+        destinations = set()
+        for sub in affected:
+            dest = output_path(base, sub)
+            if dest in destinations:
+                raise SystemExit("多个订阅指向同一份客户端配置")
+            destinations.add(dest)
+            config = load_yaml(dest)
+            if not config.get("proxy-groups") or not config.get("proxies"):
+                raise SystemExit(f"订阅 {sub['name']} 缺少已生成的节点或选择组, 请先使用正常渲染入口")
+            config["proxies"] = [_FlowMap(proxy) for proxy in config["proxies"]]
+            config["proxy-groups"] = [_FlowMap(group) for group in config["proxy-groups"]]
+            routes = resolve_pack_routes(sub, defs)
+            available = update_pack_groups(config, routes) and has_static_group(sub, defs)
+            config["rules"] = template["rules"]
+            custom = sub.get("static_custom_keywords", defs["static_custom_keywords"])
+            apply_pack_rules(config, routes, custom, available)
+            documents.append((dest, config))
+        publish_pack_routes(base, documents + settings_document)
+
+    routes = resolve_pack_routes(named or {}, defs)
+    for pack, target in routes.items():
+        print(f"{pack}={target}")
+    if named is not None:
+        rendered = load_yaml(output_path(base, named))
+        available = has_static_group(named, defs) and any(
+            g["name"] == "静态IP" for g in rendered.get("proxy-groups", ())
+        )
+        inactive = [p for p, target in routes.items() if target == "static"]
+        if inactive and not available:
+            print(f"静态IP 组不可用, {', '.join(inactive)} 未生效, 沿用原规则", file=sys.stderr)
+    return 0
 
 
 def cmd_render(args):
@@ -2503,11 +2689,6 @@ def cmd_field_values(args):
             out["static_strategy"] = str(s.get("static_strategy") or "")
         else:
             out["static_strategy"] = f"(继承: {defs.get('static_strategy','off')})"
-        if "static_service_packs" in s:
-            out["static_service_packs"] = ",".join(s.get("static_service_packs") or []) or "(空)"
-        else:
-            gv = defs.get("static_service_packs") or []
-            out["static_service_packs"] = f"(继承: {','.join(gv) if gv else '空'})"
         if "static_custom_keywords" in s:
             out["static_custom_keywords"] = ",".join(s.get("static_custom_keywords") or []) or "(空)"
         else:
@@ -2526,7 +2707,6 @@ def cmd_field_values(args):
             "external_url": defs.get("external_url", "") or "(未启用)",
             "external_name_prefix": defs.get("external_name_prefix", ""),
             "static_strategy": str(defs.get("static_strategy", "off")),
-            "static_service_packs": ",".join(defs.get("static_service_packs") or []) or "(空)",
             "static_custom_keywords": ",".join(defs.get("static_custom_keywords") or []) or "(空)",
             "static_name_prefix": defs.get("static_name_prefix", ""),
             "quality_check_enabled": defs.get("quality_check_enabled", "off"),
@@ -2599,6 +2779,12 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init")
+    packs = sub.add_parser("pack-routes", help="查询或设置服务包分流, 保存时生成受影响的客户端订阅")
+    packs.add_argument("--name", help="订阅名称, 省略表示全局默认")
+    pack_action = packs.add_mutually_exclusive_group()
+    pack_action.add_argument("--set", nargs=2, metavar=("PACK", "TARGET"),
+                             help="包目标 default/static/speed, 单订阅还可设为 inherit")
+    pack_action.add_argument("--apply", action="store_true", help="仅更新已有订阅的客户端服务包分流")
 
     dns = sub.add_parser("dns-routing", help="显式采用仓库代理 DNS 路径, 保留已有访问规则")
     dns.add_argument("--source-template", required=True, help="仓库 ai_stack/doc/vps.yaml")
@@ -2633,8 +2819,6 @@ def build_parser():
                    help='外购 URL；"-" 表示清空回继承全局；空串表示显式禁用')
     a.add_argument("--static-strategy", dest="static_strategy",
                    help='off/on；"-" = 清空回继承')
-    a.add_argument("--static-service-packs", dest="static_service_packs",
-                   help='on 模式预设服务包，逗号分隔（如 ai,streaming）；"-" = 清空回继承')
     a.add_argument("--static-custom-keywords", dest="static_custom_keywords",
                    help='on 模式自定义 DOMAIN-KEYWORD，逗号分隔；"-" = 清空回继承')
     a.add_argument("--static-proxies", dest="static_proxies",
@@ -2657,8 +2841,6 @@ def build_parser():
                    help='外购 URL；"-" 表示清空回继承全局；空串表示显式禁用')
     e.add_argument("--static-strategy", dest="static_strategy",
                    help='off/on；"-" = 清空回继承')
-    e.add_argument("--static-service-packs", dest="static_service_packs",
-                   help='on 模式预设服务包，逗号分隔；"-" = 清空回继承')
     e.add_argument("--static-custom-keywords", dest="static_custom_keywords",
                    help='on 模式自定义关键词，逗号分隔；"-" = 清空回继承')
     e.add_argument("--static-proxies", dest="static_proxies",
@@ -2686,8 +2868,6 @@ def build_parser():
                    help="外购节点显示前缀")
     d.add_argument("--static-strategy", dest="static_strategy",
                    help="默认静态 IP 策略 off/on")
-    d.add_argument("--static-service-packs", dest="static_service_packs",
-                   help="默认 on 服务包，逗号分隔")
     d.add_argument("--static-custom-keywords", dest="static_custom_keywords",
                    help="默认 on 自定义关键词，逗号分隔")
     d.add_argument("--static-proxies", dest="static_proxies",
@@ -2782,6 +2962,7 @@ def build_parser():
 
 HANDLERS = {
     "init": cmd_init,
+    "pack-routes": cmd_pack_routes,
     "node-endpoint": cmd_node_endpoint,
     "dns-routing": cmd_dns_routing,
     "list": cmd_list,
@@ -2812,6 +2993,29 @@ HANDLERS = {
 
 def main():
     args = build_parser().parse_args()
+    # Linux 的菜单、定时入账和 HTTP 刷新都通过此 CLI 写相同的配置/发布文件.
+    # 在现有目录上加锁, 避免服务包批量保存覆盖同时写入的账单或刚刷新的订阅.
+    writes = args.cmd in ("add", "edit", "remove", "render", "defaults", "set-disabled",
+                          "record-usage", "reset-period", "enforce", "node-endpoint", "dns-routing")
+    if args.cmd == "pack-routes":
+        writes = bool(args.set or args.apply)
+    if writes and os.name == "posix" and os.path.isdir(args.base):
+        import fcntl
+        # 生产统计持有这把锁并通过子进程执行 render, 只有外部的服务包写操作参与竞争.
+        stats_lock = None
+        try:
+            if args.cmd == "pack-routes" and os.path.realpath(args.base) == "/opt/ai-stack/clash":
+                stats_lock = os.open("/run/clash_subs.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+                fcntl.flock(stats_lock, fcntl.LOCK_EX)
+            directory = os.open(args.base, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX)
+                return HANDLERS[args.cmd](args)
+            finally:
+                os.close(directory)
+        finally:
+            if stats_lock is not None:
+                os.close(stats_lock)
     return HANDLERS[args.cmd](args)
 
 

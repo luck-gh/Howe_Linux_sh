@@ -924,12 +924,12 @@ _static_input_hint() {
 # 把"全局默认"+所有订阅打成一个编号列表，只输一次编号就锁定目标
 # 输出变量：STATIC_TARGET="" 表示默认；非空表示订阅名
 _static_pick_target() {
-  print_header "Clash 静态资源 — 选择范围"
+  print_header "Clash 配置 — 选择范围"
   local _names
   _names=$(_clash_query list --names) || return 1
   echo ""
   echo -e "  ${W}选择操作目标${N}"
-  echo -e "    ${W}[1]${N} 全局默认池（所有订阅未自填时继承）"
+  echo -e "    ${W}[1]${N} 全局默认（订阅未单独设置时继承）"
   local -a _arr=()
   local _i=2 _n
   while IFS= read -r _n; do
@@ -1229,7 +1229,7 @@ _static_apply_changes() {
   reload_clash_subscription
 }
 
-# 静态 IP 总览：打印全局默认 + 各订阅的策略 / 服务包 / 关键词 / 资源数
+# 静态 IP 总览：打印全局默认 + 各订阅的策略 / 关键词 / 资源数
 _static_print_overview() {
   local _kv _line
   echo -e "  ${W}── 全局默认 ──${N}"
@@ -1244,7 +1244,6 @@ _static_print_overview() {
   _g_pool_n=$(_clash_query static-list) || return 1
   _g_pool_n=${_g_pool_n%%$'\n'*}
   printf "    策略       : %s\n"   "${_g[static_strategy]:-?}"
-  printf "    服务包     : %s\n"   "${_g[static_service_packs]:-(空)}"
   printf "    自定义关键词: %s\n"  "${_g[static_custom_keywords]:-(空)}"
   printf "    资源池     : %s\n"   "${_g_pool_n:-(无)}"
   echo ""
@@ -1269,17 +1268,15 @@ _static_print_overview() {
     local _pool
     _pool=$(_clash_query static-list --name "$_n") || return 1
     _pool=${_pool%%$'\n'*}
-    printf "    %-16s 策略=%s  服务包=%s  关键词=%s  资源=%s\n" \
+    printf "    %-16s 策略=%s  关键词=%s  资源=%s\n" \
       "$_n" \
       "${_s[static_strategy]:-?}" \
-      "${_s[static_service_packs]:-(空)}" \
       "${_s[static_custom_keywords]:-(空)}" \
       "${_pool:-(无)}"
   done <<< "$_names"
 }
 
-# 编辑某目标（默认 / 订阅）的静态 IP 策略字段（策略 / 服务包 / 关键词）
-# 字段循环：[1] 策略  [2] 服务包  [3] 自定义关键词；[1][2] 走 ID 选择器，[3] 文本输入
+# 编辑全局默认或某个订阅的静态 IP 策略和自定义关键词
 _static_menu_strategy() {
   _static_pick_target || return
   local _target="$STATIC_TARGET"
@@ -1300,22 +1297,19 @@ _static_menu_strategy() {
   done <<< "$_field_snapshot"
 
   # 待提交值（空 = 不修改；"-" = 清空回继承）
-  local _strat="" _packs="" _kws=""
+  local _strat="" _kws=""
 
   while true; do
     clear
     echo -e "  ${W}── 静态 IP 策略：${_label} ──${N}"
     echo ""
-    local _v1 _v2 _v3
+    local _v1 _v2
     if [[ -n "$_strat" ]]; then _v1="${G}[修改]${N} $_strat"
     else _v1="${DIM}${_cur[static_strategy]:-?}${N}"; fi
-    if [[ -n "$_packs" ]]; then _v2="${G}[修改]${N} $_packs"
-    else _v2="${DIM}${_cur[static_service_packs]:-(空)}${N}"; fi
-    if [[ -n "$_kws" ]]; then _v3="${G}[修改]${N} $_kws"
-    else _v3="${DIM}${_cur[static_custom_keywords]:-(空)}${N}"; fi
+    if [[ -n "$_kws" ]]; then _v2="${G}[修改]${N} $_kws"
+    else _v2="${DIM}${_cur[static_custom_keywords]:-(空)}${N}"; fi
     echo -e "    ${W}[1]${N} 静态 IP 策略 off/on                         : $_v1"
-    echo -e "    ${W}[2]${N} 静态 IP 服务包 ai,streaming,banking,social,ip : $_v2"
-    echo -e "    ${W}[3]${N} 静态 IP 自定义关键词（如 openai,claude）    : $_v3"
+    echo -e "    ${W}[2]${N} 静态 IP 自定义关键词（如 openai,claude）    : $_v2"
     echo -e "    ${DIM}[0/Y/回车] 完成并保存    [N] 放弃修改返回    [q] 退出菜单${N}"
     echo ""
     local _in
@@ -1323,27 +1317,26 @@ _static_menu_strategy() {
 
     case "$_in" in
       q|Q)
-        if [[ -n "$_strat$_packs$_kws" ]]; then
+        if [[ -n "$_strat$_kws" ]]; then
           info "已放弃未保存的修改"
         fi
         _STATIC_QUIT=1
         return
         ;;
       n|N)
-        if [[ -n "$_strat$_packs$_kws" ]]; then
+        if [[ -n "$_strat$_kws" ]]; then
           info "已放弃未保存的修改"
         fi
         return
         ;;
       0|y|Y|"")
-        if [[ -z "$_strat" && -z "$_packs" && -z "$_kws" ]]; then
+        if [[ -z "$_strat" && -z "$_kws" ]]; then
           info "未修改任何字段"
           return
         fi
         local -a _args
         if [[ -z "$_target" ]]; then _args=(defaults); else _args=(edit "$_target"); fi
         [[ -n "$_strat" ]] && _args+=(--static-strategy "$_strat")
-        [[ -n "$_packs" ]] && _args+=(--static-service-packs "$_packs")
         [[ -n "$_kws"   ]] && _args+=(--static-custom-keywords "$_kws")
         if python3 "$(_clash_py)" --base "$(_clash_dir)" "${_args[@]}"; then
           log "策略已更新"
@@ -1370,78 +1363,6 @@ _static_menu_strategy() {
         esac
         ;;
       2)
-        echo ""
-        echo -e "  ${DIM}选中后这些预设关键词会被注入 rules，命中即走 静态IP 组${N}"
-        echo -e "  ${DIM}（DOMAIN-KEYWORD 子串匹配；多个服务包合并去重，原 rules 顺序保留在后）${N}"
-        echo ""
-        echo -e "    ${W}[1] ai${N}        AI 推理 / 助手类，按地区风控严格，常需固定海外住宅 IP"
-        echo -e "        ${DIM}openai     ChatGPT / GPT API：账号封禁敏感，IP 跳变易触发风控${N}"
-        echo -e "        ${DIM}anthropic  Claude API / claude.ai：地区限制 + IP 信誉检查${N}"
-        echo -e "        ${DIM}claude     claude.ai 主域名${N}"
-        echo -e "        ${DIM}chatgpt    chat.openai.com 历史域名${N}"
-        echo -e "        ${DIM}perplexity perplexity.ai：部分功能要求稳定 IP${N}"
-        echo -e "        ${DIM}googleapis Gemini / Vertex / Google Cloud API：账号常绑 IP${N}"
-        echo ""
-        echo -e "    ${W}[2] streaming${N} 流媒体平台，按授权地区放内容，IP 国别决定可看片库"
-        echo -e "        ${DIM}netflix      Netflix：检测代理 IP 严，住宅 IP 才稳${N}"
-        echo -e "        ${DIM}disneyplus   Disney+：地区授权严格${N}"
-        echo -e "        ${DIM}hulu         Hulu：仅美国可看，必须美国 IP${N}"
-        echo -e "        ${DIM}primevideo   Amazon Prime Video：按区放内容${N}"
-        echo -e "        ${DIM}spotify      Spotify：账号注册地与 IP 绑定，跳区会被锁${N}"
-        echo ""
-        echo -e "    ${W}[3] banking${N}   支付 / 跨境金融，登录强校验 IP 一致性，跳变易冻结账户"
-        echo -e "        ${DIM}paypal     PayPal：账号风控对 IP 漂移极敏感${N}"
-        echo -e "        ${DIM}wise       Wise (TransferWise)：跨境汇款 KYC 验 IP${N}"
-        echo -e "        ${DIM}stripe     Stripe Dashboard：商户后台、登录验 IP${N}"
-        echo ""
-        echo -e "    ${W}[4] social${N}    海外社交，账号注册期/敏感操作要求 IP 稳定不闪变"
-        echo -e "        ${DIM}twitter    twitter.com / x.com：注册/改资料/发文易触发挑战${N}"
-        echo -e "        ${DIM}facebook   facebook.com：登录验 IP 严，跨国跳易锁号${N}"
-        echo -e "        ${DIM}instagram  instagram.com：与 facebook 共用风控基础设施${N}"
-        echo ""
-        echo -e "    ${W}[5] ip${N}        IP 检测站，专门用来验证当前出口 IP 是否真的走了静态"
-        echo -e "        ${DIM}ippure / ipapi / ipinfo / myip / ip.sb / ipify${N}"
-        echo -e "        ${DIM}icanhazip / ifconfig.me / ipchaxun / whatismyip${N}"
-        echo -e "        ${DIM}选中后访问这些站点会自动走 静态IP 组，方便边切边验证${N}"
-        echo ""
-        [[ -n "$_target" ]] && echo -e "    ${W}[6]${N} 清空回继承默认"
-        echo -e "    ${DIM}[0 / 回车] 取消    [q] 退出菜单${N}"
-        echo ""
-        local _x
-        read -erp "  服务包编号：" _x
-        if [[ "$_x" =~ ^[qQ]$ ]]; then
-          _STATIC_QUIT=1; return
-        fi
-        if [[ -z "$_x" || "$_x" == "0" || "$_x" =~ ^[yYnN]$ ]]; then
-          :
-        else
-          local -a _pn=(ai streaming banking social ip) _picked=()
-          local _tok _has_clear=0 _has_bad=0
-          for _tok in $(echo "$_x" | tr ',' ' '); do
-            [[ -z "$_tok" ]] && continue
-            if [[ "$_tok" == "6" && -n "$_target" ]]; then
-              _has_clear=1
-            elif [[ "$_tok" =~ ^[1-5]$ ]]; then
-              _picked+=("${_pn[$((_tok-1))]}")
-            else
-              _has_bad=1; warn "无效编号: $_tok"
-            fi
-          done
-          if (( _has_clear == 1 )); then
-            _packs="-"
-          elif (( ${#_picked[@]} > 0 )); then
-            local -A _seen=()
-            local -a _uniq=()
-            for _tok in "${_picked[@]}"; do
-              [[ -z "${_seen[$_tok]:-}" ]] && { _uniq+=("$_tok"); _seen[$_tok]=1; }
-            done
-            _packs=$(IFS=,; echo "${_uniq[*]}")
-          elif (( _has_bad == 1 )); then
-            warn "全部输入无效，未修改"
-          fi
-        fi
-        ;;
-      3)
         echo ""
         if [[ -n "$_target" ]]; then
           echo -e "  ${DIM}留空 = 不修改；输入 - = 清空回继承默认；输入 q = 退出菜单${N}"
@@ -1471,7 +1392,7 @@ _clash_menu_static() {
     print_header "静态 IP 资源管理"
     _static_print_overview || return 1
     echo ""
-    echo -e "    ${W}[1]${N} 编辑策略 / 服务包 / 关键词（默认 或 某订阅）"
+    echo -e "    ${W}[1]${N} 编辑策略 / 自定义关键词（默认 或 某订阅）"
     echo -e "    ${W}[2]${N} 列出资源（生效池）"
     echo -e "    ${W}[3]${N} 添加资源（[annotation:]host:port:user:password；预览后确认）"
     echo -e "    ${W}[4]${N} 修改资源（按编号选；输入完整新行；预览后确认）"
@@ -1731,6 +1652,68 @@ _clash_menu_quality() {
   done
 }
 
+# 服务包只修改客户端分流, 由 pack-routes 保存并重渲染订阅.
+_clash_menu_pack_routes() {
+  local STATIC_TARGET _STATIC_QUIT=0
+  _static_pick_target || return
+  local _scope="全局默认"
+  local -a _args=(pack-routes)
+  if [[ -n "$STATIC_TARGET" ]]; then
+    _scope="订阅 $STATIC_TARGET"
+    _args+=(--name "$STATIC_TARGET")
+  fi
+
+  local -a _packs=(ai streaming dev banking social ip)
+  local -a _labels=(AI 流媒体 '开发（GitHub）' 支付与金融 社交 'IP 检测')
+  local -A _labels_by_target=([static]="静态 IP" [speed]="高速" [default]="默认代理")
+  local _snapshot _pack _target _choice _index
+  while true; do
+    print_header "Clash 服务包分流 / $_scope"
+    _snapshot=$(_clash_query "${_args[@]}") || return 1
+    local -A _routes=()
+    while IFS='=' read -r _pack _target; do
+      _routes[$_pack]=$_target
+    done <<< "$_snapshot"
+    echo "  当前生效目标"
+    for _index in "${!_packs[@]}"; do
+      _pack=${_packs[$_index]}
+      _target=${_routes[$_pack]}
+      printf '    %b[%d]%b %s  %s\n' "$W" "$((_index+1))" "$N" "${_labels[$_index]}" "${_labels_by_target[$_target]}"
+    done
+    echo -e "    ${DIM}[0 / 回车] 返回${N}"
+    read -erp "  选择服务包：" _choice || return
+    case "$_choice" in
+      0|q|Q|"") return ;;
+      [1-6]) _pack=${_packs[$((_choice-1))]} ;;
+      *) warn "无效编号"; continue ;;
+    esac
+
+    printf '\n  %s\n' "${_labels[$((_choice-1))]}"
+    echo -e "    ${W}[1]${N} 静态 IP"
+    echo -e "    ${W}[2]${N} 高速"
+    echo -e "    ${W}[3]${N} 默认代理"
+    [[ -n "$STATIC_TARGET" ]] && echo -e "    ${W}[4]${N} 继承全局默认"
+    echo -e "    ${DIM}[0 / 回车] 取消${N}"
+    read -erp "  选择并保存目标：" _choice || return
+    case "$_choice" in
+      0|"") continue ;;
+      q|Q) return ;;
+      1) _target=static ;;
+      2) _target=speed ;;
+      3) _target=default ;;
+      4)
+        if [[ -z "$STATIC_TARGET" ]]; then
+          warn "全局默认无可继承对象"
+          continue
+        fi
+        _target=inherit
+        ;;
+      *) warn "无效编号"; continue ;;
+    esac
+    python3 "$(_clash_py)" --base "$(_clash_dir)" "${_args[@]}" --set "$_pack" "$_target" || return 1
+  done
+}
+
 # 用户入口：菜单调用 → 订阅管理子菜单
 refresh_clash_subscription() {
   if ! $INST_SINGBOX; then
@@ -1760,6 +1743,7 @@ refresh_clash_subscription() {
     echo -e "    ${W}[7]${N} 同步配置（重渲染 yaml + 同步 Caddyfile / sing-box / nft，仅在变化时重启）"
     echo -e "    ${W}[8]${N} 静态 IP 资源管理（默认池 / 订阅池，host:port:user:password）"
     echo -e "    ${W}[9]${N} IP 检测（[自建]/[外购]/[静态] 节点名后缀质量分）"
+    echo -e "    ${W}[10]${N} 服务包分流（静态 IP / 高速 / 默认代理）"
     echo -e "    ${W}[e]${N} 节点入口（稳定域名 / IP, 保留现有 SNI）"
     echo ""
     echo -e "    ${DIM}[0] 返回${N}"
@@ -1776,6 +1760,7 @@ refresh_clash_subscription() {
       7) _clash_menu_refresh ;;
       8) _clash_menu_static ;;
       9) _clash_menu_quality ;;
+      10) _clash_menu_pack_routes ;;
       e|E) _clash_menu_node_endpoint || return 1 ;;
       0|"") break ;;
       *) warn "无效选项" ;;

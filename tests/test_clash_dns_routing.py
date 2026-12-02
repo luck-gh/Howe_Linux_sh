@@ -82,14 +82,18 @@ class DnsRoutingTests(unittest.TestCase):
                 clash.HANDLERS[args.cmd](args)
         command("node-endpoint", "--init", "--server", "node.example.com", "--verify-cert")
         command("init")
+        command("defaults", "--exit-ip-show-enabled", "off")
         command("add", "synthetic", "--token", "synthetic-token", "--password", "synthetic-password")
+        rendered_rules = []
         with mock.patch.object(clash, "format_geo_label", return_value="synthetic"), \
                 mock.patch.object(clash, "load_external_proxies", return_value=[]):
             for _ in range(2):
                 command("render", "--all")
-                output = yaml.safe_load((self.base / "output/synthetic-token/clash.yaml").read_text())
+                output = yaml.safe_load((self.base / "output/synthetic-token/clash.yaml").read_text(encoding="utf-8"))
                 self.assertEqual(output["dns"], template["dns"])
-                self.assertEqual(output["rules"], template["rules"])
+                self.assertEqual([rule for rule in output["rules"] if rule in template["rules"]], template["rules"])
+                rendered_rules.append(output["rules"])
+        self.assertEqual(rendered_rules[0], rendered_rules[1])
 
 
 if __name__ == "__main__":

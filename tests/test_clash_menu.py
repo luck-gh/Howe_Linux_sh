@@ -241,6 +241,56 @@ _clash_menu_refresh
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(trace[1:], ['setup', 'caddy', 'certificate', 'reload', 'cache', 'render', 'list'])
 
+    def test_service_pack_menu_routes_and_cancels_without_reloading(self):
+        stubs = r'''
+W='\033[1m' N='\033[0m'
+_clash_query() {
+  printf 'QUERY %s\n' "$*" >> "$MENU_TRACE"
+  case "$*" in
+    'list --brief') : ;;
+    'list --names') printf 'synthetic-0\nsynthetic-1\n' ;;
+    'pack-routes'|'pack-routes --name synthetic-1')
+      printf 'ai=static\nstreaming=speed\ndev=speed\nbanking=default\nsocial=default\nip=default\n' ;;
+    *) return 97 ;;
+  esac
+}
+python3() {
+  shift 3
+  case "$*" in
+    'pack-routes --set '*|'pack-routes --name synthetic-1 --set '*)
+      printf 'SET %s\n' "$*" >> "$MENU_TRACE" ;;
+    *) echo MUTATION_FORBIDDEN >> "$MENU_TRACE"; return 98 ;;
+  esac
+}
+setup_clash_subscription() { echo MUTATION_FORBIDDEN >> "$MENU_TRACE"; }
+reload_clash_subscription() { echo MUTATION_FORBIDDEN >> "$MENU_TRACE"; }
+write_caddyfile() { echo MUTATION_FORBIDDEN >> "$MENU_TRACE"; }
+render_clash_subscription() { echo MUTATION_FORBIDDEN >> "$MENU_TRACE"; }
+'''
+        cases = (
+            ('cancel', 'refresh_clash_subscription', '10\n1\n2\n0\n0\n\n0\n',
+             'pack-routes', []),
+            ('global', '_clash_menu_pack_routes', '1\n2\n3\n3\n2\n0\n',
+             'pack-routes', ['pack-routes --set streaming default', 'pack-routes --set dev speed']),
+            ('subscription', '_clash_menu_pack_routes', '3\n1\n1\n6\n4\n0\n',
+             'pack-routes --name synthetic-1',
+             ['pack-routes --name synthetic-1 --set ai static', 'pack-routes --name synthetic-1 --set ip inherit']),
+        )
+        before = self.fixture.snapshot()
+        for label, command, user_input, query, setters in cases:
+            with self.subTest(scope=label):
+                result, trace = self.fixture.run(stubs+command, user_input)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('QUERY '+query, trace)
+                self.assertIn('\x1b[1m[6]\x1b[0m IP 检测', result.stdout)
+                self.assertNotIn(r'\033', result.stdout)
+                self.assertEqual([x for x in trace if x.startswith('SET ')], ['SET '+x for x in setters])
+                self.assertEqual(self.fixture.snapshot(), before)
+                self.assertFalse(any(x.startswith('SYSTEMCTL ') for x in trace))
+                self.assertNotIn('MUTATION_FORBIDDEN', trace)
+                self.assertNotIn('EXTERNAL_FORBIDDEN', trace)
+                self.assertNotIn('NETWORK_FORBIDDEN', trace)
+
 
 def benchmark(shell_source, repetitions):
     samples = []

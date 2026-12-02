@@ -136,6 +136,40 @@ python3 ai_stack/doc/clash_subs.py --base /path/to/candidate-clash render --all
 [TLS](https://wiki.metacubex.one/config/proxies/tls/) 与
 [Cloudflare 代理状态](https://developers.cloudflare.com/dns/proxy-status/).
 
+## 服务包分流
+
+从仓库根目录运行 `bash ai_stack/ai-stack-setup.sh`, 依次选择「AI 服务栈管理 → 配置查询与修改 → Clash 订阅管理 → [10] 服务包分流」, 再选择全局默认或某个订阅, 设置该服务包的出口。
+
+| 服务包 | 内置默认 |
+|---|---|
+| AI (`ai`)、IP 查询 (`ip`) | 静态 IP (`static`) |
+| 流媒体 (`streaming`)、开发 (`dev`) | 高速 (`speed`) |
+| 金融 (`banking`)、社交 (`social`) | 默认代理 (`default`) |
+
+`defaults.yaml` 的 `defaults.pack_routes` 逐包覆盖内置默认, `subs.yaml` 各订阅的
+`pack_routes` 再逐包覆盖全局。订阅选择「继承全局默认」会移除该包的订阅级覆盖。
+
+「高速」默认选「VPS 节点」, 有「静态IP」或「外购」组的订阅还可手动选这些组。
+四个出口组齐全时, 客户端组列表和主代理组中的出口选项依次为「VPS 节点」「静态IP」「高速」「外购」。
+主代理组也可选择「高速」。选中子组后, 流量使用该子组当前选项。
+要使用实际的静态出口, 在「静态IP」组选择具体静态节点; 组首的服务包说明项使用 VPS 出口。
+选「默认代理」的包沿用模板规则。
+选「静态 IP」但订阅没有可用静态组时, 该包也沿用模板规则。
+
+在已部署目录中可用同一入口查询和发布客户端配置。
+
+```bash
+python3 clash_subs.py --base . pack-routes
+python3 clash_subs.py --base . pack-routes --name NAME
+python3 clash_subs.py --base . pack-routes --set streaming speed
+python3 clash_subs.py --base . pack-routes --name NAME --set ai inherit
+python3 clash_subs.py --base . pack-routes --apply
+```
+
+`--set` 保存后发布受影响的已有订阅, 全局修改仅影响继承该包的订阅。
+`--apply` 用当前设置更新已有订阅的分流, 可加 `--name NAME` 限定单个订阅。
+发布复用已有节点, 无需触发统计或 IP 质量刷新, 客户端更新订阅后生效。
+
 ## 节点命名统一规范(物理节点)
 
 ```
@@ -189,7 +223,7 @@ python3 ai_stack/doc/clash_subs.py --base /path/to/candidate-clash render --all
 - `[自建] 剩余流量:xx GB`
 - `[自建] 距离下次重置:xx 天`
 - `[自建] 套餐到期:YYYY-MM-DD`
-- `[静态] 服务包: ai,ip`
+- `[静态] 服务包: ai,ip` (显示该订阅当前指向静态 IP 的包)
 - `[静态] 关键词: (无)`
 
 `[外购]` 的信息节点由机场塞在 yaml 里(name 含关键词 `剩余/流量/重置/到期/倍率/套餐/公告/续费/官网/距离/工单/客服/群组/网址/域名/节点信息`),识别后置顶,不评分不排序。
