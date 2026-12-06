@@ -82,6 +82,95 @@ capture_command() {
   timeout -s KILL "$seconds" "$@"
 }
 check_fence() { final_run python3 -B "$source_dir/migration_caddyfile.py" check-fenced "$fence"; }
+ai_apps=(new-api sub2api 9router kiro-rs)
+declare -A ai_stop_ids ai_stop_restarts
+drain_cli() {
+  local remaining
+  remaining=$(final_budget) || return 1
+  if (( remaining > 5 )); then remaining=5; fi
+  timeout --foreground --signal=TERM "$remaining" "$@"
+}
+stopped_apps() {
+  local container state status exit_code oom restarts failed=0 waiting=0
+  for container in "${ai_apps[@]}"; do
+    if ! state=$(drain_cli docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.RestartCount}}' "${ai_stop_ids[$container]}"); then
+      printf 'AI_STOP_UNVERIFIED container=%s\n' "$container" >&"$journal_stderr"
+      failed=1
+      continue
+    fi
+    read -r status exit_code oom restarts <<< "$state"
+    if [[ $oom != false || $restarts != "${ai_stop_restarts[$container]}" ||
+          ( $status == exited && $exit_code != 0 && $exit_code != 143 ) ||
+          ( $status != exited && $status != running ) ]]; then
+      printf 'AI_STOP_ABNORMAL container=%s status=%s exit=%s oom=%s restarts=%s\n' \
+        "$container" "$status" "$exit_code" "$oom" "$restarts" >&"$journal_stderr"
+      failed=1
+    elif [[ $status == running ]]; then
+      waiting=1
+    fi
+  done
+  (( failed == 0 )) || return 2
+  (( waiting == 0 ))
+}
+durable_ai_stop() {
+  local root container
+  root=$(drain_cli docker info --format '{{.DockerRootDir}}') || return 1
+  [[ $root == /* ]] || return 1
+  for container in "${ai_apps[@]}"; do
+    # Docker 的持久状态记录比当前 exited 更强: unless-stopped 重启时依赖该标志.
+    if ! drain_cli python3 -c '
+import json, pathlib, sys
+identity = sys.argv[2]
+with (pathlib.Path(sys.argv[1]) / "containers" / identity / "config.v2.json").open() as stream:
+    record = json.load(stream)
+raise SystemExit(0 if record["ID"] == identity and record["HasBeenManuallyStopped"] is True else 1)
+' "$root" "${ai_stop_ids[$container]}"; then
+      printf 'AI_STOP_NOT_DURABLE container=%s\n' "$container" >&"$journal_stderr"
+      return 1
+    fi
+  done
+}
+stop_ai_gracefully() {
+  local container state identity signal status restarts end rc signal_failed=0
+  for container in "${ai_apps[@]}"; do
+    state=$(drain_cli docker inspect --format '{{.Id}} {{or .Config.StopSignal "SIGTERM"}} {{.State.Status}} {{.RestartCount}}' "$container") || return 1
+    read -r identity signal status restarts <<< "$state"
+    if [[ ! $identity =~ ^[0-9a-f]{64}$ || $status != running || ! $restarts =~ ^[0-9]+$ ||
+          ( $signal != SIGTERM && $signal != TERM && $signal != 15 ) ]]; then
+      printf 'AI_STOP_UNSUPPORTED container=%s\n' "$container" >&"$journal_stderr"
+      return 1
+    fi
+    ai_stop_ids[$container]=$identity
+    ai_stop_restarts[$container]=$restarts
+  done
+  check_fence || return 1
+  end=$(( $(date +%s) + 60 ))
+  for container in "${ai_apps[@]}"; do
+    # 显式单次 SIGTERM; Docker 此 API 不配置超时后的强杀, 也不改变容器重启策略.
+    if ! drain_cli docker kill --signal=SIGTERM "${ai_stop_ids[$container]}" >/dev/null; then
+      printf 'AI_STOP_TERM_UNCONFIRMED container=%s\n' "$container" >&"$journal_stderr"
+      signal_failed=1
+    fi
+  done
+  while :; do
+    if stopped_apps; then
+      (( signal_failed == 0 )) || return 1
+      durable_ai_stop
+      return $?
+    else
+      rc=$?
+    fi
+    (( rc != 2 )) || return 1
+    if (( $(date +%s) >= end )) || ! final_budget >/dev/null; then
+      for container in "${ai_apps[@]}"; do
+        state=$(drain_cli docker inspect --format '{{.State.Status}}' "${ai_stop_ids[$container]}") || state=unknown
+        if [[ $state != exited ]]; then printf 'AI_STOP_NOT_EXITED container=%s status=%s\n' "$container" "$state" >&"$journal_stderr"; fi
+      done
+      return 1
+    fi
+    sleep 1
+  done
+}
 capture() {
   local item=$1; shift
   if ( "$@" ); then
@@ -168,24 +257,19 @@ if [[ $mode == final ]]; then
   while :; do
     established=$(final_run ss -Htn state established '( sport = :13000 or sport = :13001 or sport = :13002 or sport = :13003 )')
     [[ -n $established ]] || break
-    (( $(date +%s) < drain_end )) || { echo '既有 AI 上游连接未排空' >&2; exit 1; }
+    if (( $(date +%s) >= drain_end )); then
+      printf '%s\n' 'AI_DRAIN_WAIT_ELAPSED_GRACEFUL_SIGTERM_NEXT' >&"$journal_stdout"
+      break
+    fi
     sleep 1
   done
-  check_fence
-  final_run docker compose --project-directory "$BACKUP_AI_BASE" -f "$BACKUP_AI_BASE/docker-compose.yml" \
-    stop --timeout -1 new-api sub2api 9router kiro-rs
-  stopped_apps() {
-    local container
-    for container in new-api sub2api 9router kiro-rs; do
-      [[ $(final_run docker inspect --format '{{.State.Running}}' "$container") == false ]] || return 1
-    done
-  }
+  stop_ai_gracefully
   pg_without_clients() {
     [[ $(final_run docker exec ai-db psql -U ai -d postgres -tAc \
       "SELECT (SELECT count(*) FROM pg_stat_activity WHERE backend_type IN ('client backend','logical replication worker') AND pid<>pg_backend_pid()) + (SELECT count(*) FROM pg_prepared_xacts);") == 0 ]]
   }
   stopped_apps
-  pg_without_clients
+  pg_without_clients || { printf '%s\n' 'AI_STOP_POSTGRES_CLIENTS_REMAIN_OR_UNVERIFIED' >&"$journal_stderr"; exit 1; }
 fi
 
 phase_log postgres
@@ -339,6 +423,7 @@ if [[ $mode == final ]]; then
   final_run python3 -B "$source_dir/migration_delta.py" verify-final "$temp_artifact" "$source_id" "$target_id" >/dev/null
   check_fence
   stopped_apps
+  durable_ai_stop
   pg_without_clients
   [[ $(final_run docker inspect --format '{{.State.Running}}' ai-redis) == false ]]
 fi

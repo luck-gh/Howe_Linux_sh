@@ -1,5 +1,6 @@
 import copy
 from contextlib import nullcontext
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import subprocess
@@ -138,6 +139,68 @@ class CaddyfileFenceTest(unittest.TestCase):
         self.assertEqual(phases[1], ('start', 'ai-redis-fixture'))
         self.assertEqual(phases[-2:], ['ports', 'open'])
         self.assertEqual({event[1] for event in phases[3:-2]}, {name + '-fixture' for name in fence.SERVICES[2:]})
+
+    def test_restored_retry_refuses_any_final_transfer_evidence(self):
+        transaction = 'a' * 64
+        unit = 'howe-ai-source-recovery-' + transaction[:16]
+        restored = {'phase': 'restored', 'transaction_sha256': transaction, 'unit': unit}
+        configs = {'candidate': config()}
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            final = base / 'outgoing-final'
+            final.mkdir()
+            with patch.object(fence, 'BASE', base), patch.object(fence, 'state_read', return_value=restored), \
+                    patch.object(fence, 'current_documents',
+                                 return_value=(Path('entity'), None, None, configs, 'original', 'original')), \
+                    patch.object(fence, 'adapt_candidate', return_value=configs['candidate']):
+                self.assertEqual(fence.restored_for_retry(base / 'fixture', transaction), restored)
+                (final / '.target-restored.sha256').touch()
+                with self.assertRaisesRegex(fence.FenceError, '最终包'):
+                    fence.restored_for_retry(base / 'fixture', transaction)
+
+    def test_check_live_uses_restored_verification_after_atomic_rollback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            baseline = config()
+            contents = dict.fromkeys(fence.FILES, b'fixture')
+            contents.update({
+                'Caddyfile.original': self.source,
+                'Caddyfile.candidate': fence.render(self.source),
+                'baseline.json': json.dumps(baseline).encode(),
+                'candidate.json': json.dumps(fence.expected_candidate(baseline)).encode(),
+            })
+            for name, payload in contents.items():
+                (directory / name).write_bytes(payload)
+            record = {'format': 1, 'kind': 'caddyfile-fence-prepared',
+                      'files': {name: fence.sha(payload) for name, payload in contents.items()}}
+            (directory / 'transaction.json').write_text(json.dumps(record))
+            (directory / 'state.json').write_text('{"phase": "restored"}')
+            with patch.object(fence, 'restored_for_retry') as check_retry, patch.object(fence, 'boot_state') as old_boot:
+                transaction = fence.check(directory, live_check=True)
+            check_retry.assert_called_once_with(directory, transaction)
+            old_boot.assert_not_called()
+
+    def test_rearm_reuses_independent_service_and_replaces_timer_only(self):
+        first = datetime(2026, 12, 6, 4, 30, tzinfo=timezone.utc)
+        new = datetime(2026, 12, 6, 4, 45, tzinfo=timezone.utc)
+        unit = 'howe-ai-source-recovery-fixture'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            answers = {'is-active': 'active', 'is-enabled': 'enabled', 'show': 'inactive'}
+            with patch.object(fence, 'SYSTEMD_PATH', root), patch.object(fence, 'sync_directory'), \
+                    patch.object(fence, 'cmd', side_effect=lambda *args: answers.get(args[1], '')) as cmd:
+                fence.arm(root / 'package', unit, first)
+                service = root / (unit + '.service')
+                previous = service.read_bytes()
+                inode = service.stat().st_ino
+                cmd.reset_mock()
+                fence.arm(root / 'package', unit, new, rearm=True)
+                self.assertEqual(service.read_bytes(), previous)
+                self.assertEqual(service.stat().st_ino, inode)
+                self.assertIn('04:45:00 UTC', (root / (unit + '.timer')).read_text())
+                calls = [call.args[1:] for call in cmd.call_args_list]
+                self.assertEqual(calls[:2], [('disable', '--now', unit + '.timer'), ('stop', unit + '.service')])
+                self.assertIn(('enable', '--now', unit + '.timer'), calls)
 
 
 if __name__ == '__main__':

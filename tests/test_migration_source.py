@@ -1,7 +1,9 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -9,7 +11,10 @@ import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'ai_stack' / 'migration_source.sh'
-CONFIG, MANIFEST = re.findall(r"<<'PY'[^\n]*\n(.*?)\nPY\n", SCRIPT.read_text(encoding='utf-8'), re.S)
+SOURCE = SCRIPT.read_text(encoding='utf-8')
+CONFIG, MANIFEST = re.findall(r"<<'PY'[^\n]*\n(.*?)\nPY\n", SOURCE, re.S)
+DRAIN = SOURCE[SOURCE.index('ai_apps=('):SOURCE.index('\ncapture() {')]
+BASH = os.environ.get('HOWE_TEST_BASH') or (shutil.which('bash') if sys.platform.startswith('linux') else None)
 SERVICES = ('ai-db', 'ai-redis', 'new-api', 'sub2api', '9router', 'kiro-rs')
 
 
@@ -50,6 +55,32 @@ class OnlinePreservationTest(unittest.TestCase):
             self.assertEqual(manifest['files']['postgres/newapi.dump'], {
                 'sha256': hashlib.sha256(b'synthetic dump').hexdigest(), 'size': len(b'synthetic dump'),
             })
+
+    def test_ai_stop_explicitly_uses_only_sigterm_and_checks_persistent_stop(self):
+        self.assertIn('docker kill --signal=SIGTERM', DRAIN)
+        self.assertNotRegex(DRAIN, r'SIGKILL|--kill-after|docker stop')
+        self.assertIn('AI_DRAIN_WAIT_ELAPSED_GRACEFUL_SIGTERM_NEXT', SOURCE)
+        self.assertIn('record["HasBeenManuallyStopped"] is True', DRAIN)
+
+    @unittest.skipUnless(BASH, '需要 Linux Bash')
+    def test_stop_rejects_137_and_accepts_clean_sigterm(self):
+        fixture = r'''
+exec {journal_stderr}>&2
+for app in "${ai_apps[@]}"; do
+  ai_stop_ids[$app]=$app
+  ai_stop_restarts[$app]=0
+done
+drain_cli() {
+  if [[ ${@: -1} == kiro-rs ]]; then printf 'exited %s false 0\n' "$EXIT_RESULT"
+  else printf 'exited 0 false 0\n'; fi
+}
+stopped_apps
+'''
+        okay = subprocess.run([BASH, '-c', DRAIN + fixture], env={**os.environ, 'EXIT_RESULT': '143'}, capture_output=True)
+        self.assertEqual(okay.returncode, 0, okay.stderr)
+        failed = subprocess.run([BASH, '-c', DRAIN + fixture], env={**os.environ, 'EXIT_RESULT': '137'}, capture_output=True)
+        self.assertEqual(failed.returncode, 2)
+        self.assertIn(b'AI_STOP_ABNORMAL container=kiro-rs status=exited exit=137', failed.stderr)
 
 
 if __name__ == '__main__':

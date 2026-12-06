@@ -310,13 +310,17 @@ def check(directory, live_check=False):
     original, candidate_text = documents['Caddyfile.original'], documents['Caddyfile.candidate']
     baseline, candidate = (json.loads(documents[name]) for name in ('baseline.json', 'candidate.json'))
     require(candidate_text == render(original) and candidate == expected_candidate(baseline), '围栏变更范围校验未通过')
-    if live_check:
+    transaction = sha(bounded_read(directory / 'transaction.json'))
+    state = directory / 'state.json'
+    if live_check and (state.exists() or state.is_symlink()):
+        restored_for_retry(directory, transaction)
+    elif live_check:
         require(record['machine'] == sha(Path('/etc/machine-id').read_bytes()) and boot_state() == record['boot']
                 and bounded_read(BOOT_FILE) == original and adapt(BOOT_FILE) == baseline
                 and adapt_candidate(directory / 'Caddyfile.candidate', Path(record['boot']['entity'])) == candidate
                 and live() == (baseline, record['etag']),
                 '现场及已准备凭据发生变化, 需要重新准备')
-    return sha(bounded_read(directory / 'transaction.json'))
+    return transaction
 
 
 def current_documents(directory):
@@ -410,22 +414,34 @@ def containers():
     return actual
 
 
-def arm(directory, unit, expires):
+def arm(directory, unit, expires, rearm=False):
     service = SYSTEMD_PATH / (unit + '.service')
     timer = SYSTEMD_PATH / (unit + '.timer')
     start = f'/usr/bin/python3 -B {directory}/migration_caddyfile.py restore {directory}'
-    with service.open('x', encoding='utf-8') as file:
-        file.write('[Unit]\nDescription=Howe AI source recovery\nAfter=caddy.service docker.service\n'
-                   f'StartLimitIntervalSec=0\n[Service]\nType=oneshot\nExecStart={start}\n'
-                   'UMask=0077\nRestart=on-failure\nRestartSec=15s\nTimeoutStartSec=900\n')
-        file.flush()
-        os.fsync(file.fileno())
-    with timer.open('x', encoding='utf-8') as file:
-        file.write(f'[Unit]\nDescription=Howe AI source recovery deadline\n[Timer]\n'
-                   f'OnCalendar={expires:%Y-%m-%d %H:%M:%S} UTC\nPersistent=true\nAccuracySec=1s\n'
-                   '[Install]\nWantedBy=timers.target\n')
-        file.flush()
-        os.fsync(file.fileno())
+    service_body = ('[Unit]\nDescription=Howe AI source recovery\nAfter=caddy.service docker.service\n'
+                    f'StartLimitIntervalSec=0\n[Service]\nType=oneshot\nExecStart={start}\n'
+                    'UMask=0077\nRestart=on-failure\nRestartSec=15s\nTimeoutStartSec=900\n')
+    timer_prefix = '[Unit]\nDescription=Howe AI source recovery deadline\n[Timer]\nOnCalendar='
+    timer_suffix = ' UTC\nPersistent=true\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n'
+    timer_body = timer_prefix + f'{expires:%Y-%m-%d %H:%M:%S}' + timer_suffix
+    if rearm:
+        for path in (service, timer):
+            require(stat.S_ISREG(secure_entity(path).st_mode), '旧恢复单元不是受管普通文件')
+        require(bounded_read(service) == service_body.encode() and re.fullmatch(
+            re.escape(timer_prefix) + r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}' + re.escape(timer_suffix),
+            bounded_read(timer).decode()), '旧恢复单元与本事务不匹配')
+        # 先撤旧的触发计划和可能排队的恢复进程；保留同一个独立执行文件及目录。
+        cmd('/usr/bin/systemctl', 'disable', '--now', unit + '.timer')
+        cmd('/usr/bin/systemctl', 'stop', unit + '.service')
+        require(all(cmd('/usr/bin/systemctl', 'show', '--property=ActiveState', '--value', name) == 'inactive'
+                    for name in (unit + '.timer', unit + '.service')), '旧恢复计划未完全停止')
+        atomic_write(timer, timer_body.encode())
+    else:
+        for path, body in ((service, service_body), (timer, timer_body)):
+            with path.open('x', encoding='utf-8') as file:
+                file.write(body)
+                file.flush()
+                os.fsync(file.fileno())
     cmd('/usr/bin/systemctl', 'daemon-reload')
     cmd('/usr/bin/systemctl', 'enable', '--now', unit + '.timer')
     require(cmd('/usr/bin/systemctl', 'is-active', unit + '.timer') == 'active'
@@ -446,11 +462,31 @@ def change(entity, state, files, configs, disk, runtime, tag, desired):
             and live()[0] == configs[desired], '磁盘或 API 读回未匹配目标, 保留独立恢复保护')
 
 
+def restored_for_retry(directory, transaction):
+    require(not grant_exists(), '源已交出写权，禁止重试围栏')
+    previous = state_read(directory)
+    require(previous['phase'] == 'restored' and previous['transaction_sha256'] == transaction
+            and previous['unit'] == 'howe-ai-source-recovery-' + transaction[:16],
+            '只有已验收恢复的同一事务可重试')
+    final = BASE / 'outgoing-final'
+    require(not any((final / name).exists() or (final / name).is_symlink()
+                    for name in ('artifact.tar', '.transport-seal', '.target-restored.sha256')),
+            '已有源最终包、封存或目标恢复回执，禁止重试围栏')
+    observed = current_documents(directory)
+    require(observed[4:6] == ('original', 'original') and
+            adapt_candidate(directory / 'Caddyfile.candidate', observed[0]) == observed[3]['candidate'],
+            '恢复后的 Caddy 现场不再匹配已审阅事务')
+    return previous
+
+
 def apply(directory, approval_path):
     with source_lock(directory):
         state_path = directory / 'state.json'
-        require(not grant_exists() and not state_path.exists() and not state_path.is_symlink(), '源写授权已存在或事务已开始')
-        transaction = check(directory, live_check=True)
+        require(not grant_exists() and not state_path.is_symlink(), '源写授权已存在或事务状态异常')
+        retry = state_path.exists()
+        transaction = check(directory, live_check=not retry)
+        previous = restored_for_retry(directory, transaction) if retry else None
+        unit = 'howe-ai-source-recovery-' + transaction[:16]
         approval_stat = approval_path.stat(follow_symlinks=False)
         require(stat.S_ISREG(approval_stat.st_mode) and approval_stat.st_uid == 0 and not approval_stat.st_mode & 0o077,
                 '批准文件必须由 root 独占')
@@ -465,11 +501,19 @@ def apply(directory, approval_path):
         require(60 <= seconds <= 86400, '恢复期限必须为未来 60 秒至 24 小时')
         actual = containers()
         require(all(running for _, running in actual.values()), '源原始六容器并非全部运行')
-        unit = 'howe-ai-source-recovery-' + transaction[:16]
+        if retry:
+            require(previous['containers'] == {name: values[0] for name, values in actual.items()},
+                    '源容器身份变化，禁止重试围栏')
+            original_state = bounded_read(state_path)
+            history = directory / f'state.restored.{sha(original_state)[:16]}.json'
+            if history.exists() or history.is_symlink():
+                require(not history.is_symlink() and bounded_read(history) == original_state, '既有恢复状态存档不一致')
+            else:
+                atomic_write(history, original_state)
         state = {'transaction_sha256': transaction, 'containers': {name: values[0] for name, values in actual.items()},
                  'unit': unit, 'rollback_at': expires.isoformat()}
         state_write(directory, state, 'arming')
-        arm(directory, unit, expires)
+        arm(directory, unit, expires, rearm=retry)
         state_write(directory, state, 'applying')
         current = current_documents(directory)
         require(current[4:6] == ('original', 'original'), '加载前磁盘与 API 出现漂移')

@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 
 
 APP_PORTS = {"new-api": 13000, "sub2api": 13001, "kiro-rs": 13002, "9router": 13003}
@@ -126,6 +127,23 @@ def listener_checks():
 def main():
     try:
         require(os.geteuid() == 0, "检查 TCP 监听进程和 Docker 网络需要 root")
+        if sys.argv[1:] == ['--connections']:
+            # 仅输出连接 AI 回环端口的客户端进程类别, 不输出对端地址、PID 或请求内容.
+            expression = '( ' + ' or '.join(f'dport = :{port}' for port in APP_PORTS.values()) + ' )'
+            counts = Counter()
+            for line in command('ss', '-Hntp', 'state', 'established', expression).splitlines():
+                fields = line.split(maxsplit=4)
+                require(len(fields) >= 4, '无法解析 AI 连接')
+                port = int(fields[3].rpartition(':')[2])
+                require(port in APP_PORTS.values(), '查询返回其他目标端口')
+                owners = re.findall(r'\("([^"]+)",pid=', fields[4]) if len(fields) == 5 else []
+                owner = ','.join(sorted(set(owners) & {'caddy', 'sshd', 'docker-proxy'})) or 'other'
+                counts[port, owner] += 1
+            print('ai_client_connections=' + str(sum(counts.values())))
+            for (port, owner), count in sorted(counts.items()):
+                print(f'port={port} process={owner} connections={count}')
+            return 0
+        require(not sys.argv[1:], '仅接受 --connections 或无参数')
         docker_checks()
         listener_checks()
         print("AI_INGRESS_LOCAL_VERIFIED_RUNNING_DOCKER_SIX_LOOPBACK_FOUR")
