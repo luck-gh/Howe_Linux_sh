@@ -9,7 +9,7 @@
 #   ai-config /opt/ai-stack 顶层 docker-compose.yml 和 .env
 #   clash     /opt/ai-stack/clash 订阅子系统
 #   singbox   /etc/sing-box
-#   caddy     /etc/caddy
+#   caddy     /etc/caddy、生成的 Caddyfile 及 /var/lib/caddy
 #   ai-cli    ~/.claude ~/.codex ~/.opencode ~/.openclaw
 #   kiro      /opt/ai-stack/kiro-rs/config（config.json + credentials.json）
 #
@@ -328,15 +328,43 @@ _bk_do_frps() {
 
 _bk_rs_frps() { _bk_extract "$1" /etc; }
 
-_bk_do_caddy() {
-  local out=$1/caddy.tar.gz
+_bk_do_caddy() (
+  local out=$1/caddy.tar.gz root=${2:-/}
+  local entry="$root/etc/caddy/Caddyfile" managed="${BACKUP_AI_BASE#/}/caddy/Caddyfile"
+  local link resolved stage
   local -a inc=()
-  [[ -d /etc/caddy ]]     && inc+=("etc/caddy")
-  [[ -d /var/lib/caddy ]] && inc+=("var/lib/caddy")
-  (( ${#inc[@]} == 0 )) && return 1
-  ( cd / && _bk_tar "$out" "${inc[@]}" ) || return 1
+  if [[ -d "$root/etc/caddy" ]]; then
+    if [[ -L "$entry" ]]; then
+      link=$(readlink -- "$entry") || return 1
+      if [[ "$link" == "/$managed" || "$link" == "../../$managed" ]]; then
+        [[ -f "$root/$managed" && ! -L "$root/$managed" ]] || {
+          warn "受管 Caddyfile 实体缺失或为符号链接，已停止备份"
+          return 1
+        }
+        # 保留生成位置, 将归档中的绝对链接改为归档根内的相对链接.
+        stage=$(mktemp -d) || return 1
+        trap 'rm -rf -- "$stage"' EXIT
+        mkdir -- "$stage/etc" || return 1
+        cp -a -- "$root/etc/caddy" "$stage/etc/" || return 1
+        ln -sfn -- "../../$managed" "$stage/etc/caddy/Caddyfile" || return 1
+        inc+=("$managed" -C "$stage" "etc/caddy" -C "$root")
+      else
+        resolved=$(realpath -e -- "$entry") || return 1
+        [[ "$link" != /* && -f "$resolved" && "$resolved" == "$(realpath -e -- "$root/etc/caddy")/"* ]] || {
+          warn "Caddyfile 链接必须指向受管配置或 /etc/caddy 内的文件，已停止备份"
+          return 1
+        }
+        inc+=("etc/caddy")
+      fi
+    else
+      inc+=("etc/caddy")
+    fi
+  fi
+  [[ -d "$root/var/lib/caddy" ]] && inc+=("var/lib/caddy")
+  (( ${#inc[@]} > 0 )) || return 1
+  ( cd "$root" && _bk_tar "$out" "${inc[@]}" ) || return 1
   _bk_seal "$out"
-}
+)
 
 _bk_do_ai_cli() {
   local out=$1/ai-cli.tar.gz
@@ -403,10 +431,11 @@ _bk_rs_clash() {
 
 _bk_rs_singbox() { _bk_extract "$1" /etc; }
 _bk_rs_caddy() {
-  _bk_extract "$1" / || return 1
+  local root=${2:-/}
+  _bk_extract "$1" "$root" || return 1
   # 归还 caddy 用户所有权（跨机 uid/gid 可能不同）
-  if id caddy >/dev/null 2>&1 && [[ -d /var/lib/caddy ]]; then
-    chown -R caddy:caddy /var/lib/caddy 2>/dev/null || true
+  if id caddy >/dev/null 2>&1 && [[ -d "$root/var/lib/caddy" ]]; then
+    chown -R caddy:caddy "$root/var/lib/caddy" 2>/dev/null || true
   fi
 }
 _bk_rs_ai_cli()  { _bk_extract "$1" "$HOME"; }
