@@ -228,6 +228,10 @@ UNIT
 # ═══════════════════════════════════════════════════════════════════
 # frp 服务端（分布式，幂等）
 # ═══════════════════════════════════════════════════════════════════
+activate_frp_server() {
+  systemctl daemon-reload && systemctl enable frps && systemctl "$1" frps
+}
+
 install_frp_server() {
   [[ "$DEPLOY_MODE" != "distributed" ]] && return 0
   step "安装 frp 穿透服务端"
@@ -284,8 +288,7 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 UNIT
 
-  systemctl daemon-reload
-  systemctl enable --now frps
+  activate_frp_server start || return 1
   log "frps 已启动，监听端口 ${FRP_PORT}"
 }
 
