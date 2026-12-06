@@ -276,7 +276,7 @@ def _read_cached_external(yaml_path):
         return None
 
 
-def fetch_external_yaml(url, base, ttl_seconds, force=False, prefer_cache=False):
+def fetch_external_yaml(url, base, ttl_seconds, force=False, prefer_cache=False, validate=None):
     """拉取外购 Clash yaml，失败兜底用旧缓存。返回 dict 或 None。
 
     缓存命中（force=False 且未过期）→ 直接读缓存
@@ -316,6 +316,12 @@ def fetch_external_yaml(url, base, ttl_seconds, force=False, prefer_cache=False)
     try:
         with urllib.request.urlopen(req, timeout=EXTERNAL_FETCH_TIMEOUT) as resp:
             body = resp.read()
+            if validate is not None:
+                try:
+                    data = yaml.safe_load(body)
+                except yaml.YAMLError as exc:
+                    raise ValueError("外购上游 YAML 解析失败") from exc
+                validate(data)
             os.makedirs(cache_dir, exist_ok=True)
             tmp = yaml_path + ".tmp"
             with open(tmp, "wb") as f:
@@ -329,7 +335,8 @@ def fetch_external_yaml(url, base, ttl_seconds, force=False, prefer_cache=False)
                 "status": resp.status,
             }
             dump_yaml(meta_path, new_meta)
-            data = _read_cached_external(yaml_path)
+            if validate is None:
+                data = _read_cached_external(yaml_path)
             _external_fetch_memo[url] = data
             return data
     except urllib.error.HTTPError as e:
@@ -2209,7 +2216,7 @@ def render_one(base, sub):
     print(f"rendered: {sub['name']} ({summary})")
 
 
-def publish_pack_routes(base, documents):
+def publish_subscription_documents(base, documents):
     """先生成全部候选文件, 再逐项原子替换; 替换失败时恢复已发布项."""
     with tempfile.TemporaryDirectory(prefix=".pack-routes-", dir=base) as work:
         prepared = []
@@ -2310,7 +2317,7 @@ def cmd_pack_routes(args):
             custom = sub.get("static_custom_keywords", defs["static_custom_keywords"])
             apply_pack_rules(config, routes, custom, available)
             documents.append((dest, config))
-        publish_pack_routes(base, documents + settings_document)
+        publish_subscription_documents(base, documents + settings_document)
 
     routes = resolve_pack_routes(named or {}, defs)
     for pack, target in routes.items():
