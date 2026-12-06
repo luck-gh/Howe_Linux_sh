@@ -344,7 +344,7 @@ _clash_menu_list() {
 
 # 提示用户从 names 列表选择一条订阅，回显选中的名字
 _clash_pick_one() {
-  local _prompt="$1" _out_var="$2"
+  local _prompt="$1" _out_var="$2" _reset_var=${3:-}
   local _names
   _names=$(_clash_query list --names) || return 1
   if [[ -z "$_names" ]]; then
@@ -362,12 +362,19 @@ _clash_pick_one() {
     _i=$((_i+1))
     printf "    ${W}[%d]${N} %s\n" "$_i" "$_n"
   done <<< "$_names"
+  if [[ -n "$_reset_var" ]]; then
+    echo -e "    ${W}[r]${N} 复位本期用量（单条 / 多条 / 全部）"
+  fi
   echo ""
   local _in
   read -erp "  选择编号或直接输入名字（留空取消）：" _in
   if [[ -z "$_in" ]]; then
     eval "$_out_var=''"
     return 1
+  fi
+  if [[ -n "$_reset_var" && ( "$_in" == r || "$_in" == R ) ]]; then
+    printf -v "$_reset_var" '%s' true
+    return 0
   fi
   if [[ "$_in" =~ ^[0-9]+$ ]] && (( _in >= 1 && _in <= ${#_arr[@]} )); then
     eval "$_out_var=\"\${_arr[$((_in-1))]}\""
@@ -598,8 +605,12 @@ _clash_field_loop() {
 # 子菜单：编辑
 _clash_menu_edit() {
   print_header "Clash 编辑订阅"
-  local _name
-  _clash_pick_one "选择要编辑的订阅" _name || return
+  local _name _reset_requested=false
+  _clash_pick_one "选择要编辑的订阅" _name _reset_requested || return
+  if $_reset_requested; then
+    _clash_menu_reset_usage "$1"
+    return
+  fi
   [[ -z "$_name" ]] && { warn "已取消"; return; }
   _clash_query show "$_name" || return
 
@@ -642,6 +653,50 @@ _clash_menu_edit() {
     reload_clash_subscription
     _clash_print_url "$_final"
   fi
+}
+
+_clash_menu_reset_usage() {
+  print_header "Clash 复位本期用量"
+  local _result_var=$1 _names _line _choice _input _confirm _message
+  local -a _choices=() _targets=()
+  local -A _numbered=() _seen=()
+  local _count=0
+  _names=$(_clash_query list --names) || return 1
+  if [[ -z "$_names" ]]; then
+    warn "没有可复位的订阅"
+    return 1
+  fi
+  while IFS= read -r _line; do
+    _count=$((_count+1))
+    _numbered[$_count]=$_line
+    printf "    ${W}[%d]${N} %s\n" "$_count" "$_line"
+  done <<< "$_names"
+  echo -e "    ${W}[a]${N} 复位全部订阅"
+  ask _input "输入编号，多个用空格分隔（如 1 3）；留空取消" || return 1
+  read -ra _choices <<< "$_input"
+  (( ${#_choices[@]} )) || return 0
+  if (( ${#_choices[@]} == 1 )) && [[ "${_choices[0],,}" == a ]]; then
+    for (( _choice=1; _choice<=_count; _choice++ )); do
+      _targets+=("${_numbered[$_choice]}")
+    done
+  else
+    for _choice in "${_choices[@]}"; do
+      if [[ ! "$_choice" =~ ^[1-9][0-9]*$ || ! -v '_numbered[$_choice]' ]]; then
+        warn "无效编号：$_choice。复位全部请单独输入 a"
+        return 1
+      fi
+      if [[ ! -v '_seen[$_choice]' ]]; then
+        _targets+=("${_numbered[$_choice]}")
+        _seen[$_choice]=1
+      fi
+    done
+  fi
+  printf '    %s\n' "${_targets[@]}"
+  askyn _confirm "将以上 ${#_targets[@]} 条订阅的本期已用流量清零？" n || return 1
+  $_confirm || return 0
+  _message=$(python3 -B "$_AI_STACK_DIR/clash_subscription_manage.py" --base "$(_clash_dir)" \
+    reset-usage -- "${_targets[@]}") || return 1
+  printf -v "$_result_var" '%s' "$_message"
 }
 
 # 子菜单：删除
@@ -1751,13 +1806,18 @@ refresh_clash_subscription() {
     fi
   done
 
+  local _edit_notice=
   while true; do
     print_header "Clash 订阅管理"
     _clash_menu_list || return 1
+    if [[ -n "$_edit_notice" ]]; then
+      info "$_edit_notice"
+      _edit_notice=
+    fi
     echo ""
     echo -e "    ${W}[1]${N} 查询单条订阅（含 token / URL / 最近统计用量）"
     echo -e "    ${W}[2]${N} 新增订阅"
-    echo -e "    ${W}[3]${N} 编辑订阅（流量 / 重置日 / 到期 / 拉取间隔 / 密码 / 端口 / 外购）"
+    echo -e "    ${W}[3]${N} 编辑订阅（配置 / 复位本期用量）"
     echo -e "    ${W}[4]${N} 删除订阅"
     echo -e "    ${W}[5]${N} 修改默认值"
     echo -e "    ${W}[6]${N} 刷新配置（自动刷新开关 / 间隔分钟数；0 = 关闭 timer，仅 serve 按需刷新）"
@@ -1776,7 +1836,10 @@ refresh_clash_subscription() {
     case "$_in" in
       1) _clash_menu_show ;;
       2) _clash_menu_add ;;
-      3) _clash_menu_edit ;;
+      3)
+        _clash_menu_edit _edit_notice
+        [[ -z "$_edit_notice" ]] || continue
+        ;;
       4) _clash_menu_remove ;;
       5) _clash_menu_defaults ;;
       6) _clash_menu_auto_refresh ;;

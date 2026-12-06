@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""刷新单条 Clash 订阅或统一到期日，沿用当前订阅和计量状态。"""
+"""刷新 Clash 订阅、统一到期日或复位本期用量。"""
 
 import argparse
 from contextlib import contextmanager, ExitStack, redirect_stderr, redirect_stdout
@@ -7,6 +7,7 @@ from datetime import date
 import fcntl
 import io
 import ipaddress
+import json
 import os
 from pathlib import Path
 import shutil
@@ -137,6 +138,18 @@ def change_ports(before, after):
                        check=True, timeout=10)
 
 
+def publish_with_ports(base, documents, original, desired):
+    change_ports(original, desired)
+    try:
+        subs.publish_subscription_documents(base, documents)
+    except OSError:
+        try:
+            change_ports(desired, original)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError('订阅保存失败且端口回退未完成，请立即核对停用端口') from exc
+        raise
+
+
 def set_expiry(base, value, apply):
     if not apply:
         rows = subs.read_subs(base)
@@ -155,17 +168,59 @@ def set_expiry(base, value, apply):
         load_external(base, row, defaults, force=False)
     documents = [render_document(base, row, defaults) for row in updated]
     documents.append((subs.paths(base)['subs'], {'subscriptions': raw}))
-    original = stats.current_disabled_set()
-    change_ports(original, desired)
-    try:
-        subs.publish_subscription_documents(base, documents)
-    except OSError:
-        try:
-            change_ports(desired, original)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise ValueError('订阅保存失败且端口回退未完成，请立即核对停用端口') from exc
-        raise
+    publish_with_ports(base, documents, stats.current_disabled_set(), desired)
     print(f'已将 {len(raw)} 条订阅的到期日设置为 {value}')
+
+
+def reset_usage(base, names):
+    if Path(base) != PRODUCTION_BASE:
+        raise ValueError('实际复位要求受管生产订阅目录')
+    raw = subs.read_subs(base)
+    selected = [subs.find_sub(raw, name) for name in dict.fromkeys(names)]
+    if any(row is None for row in selected):
+        raise ValueError('所选订阅已变更，请返回菜单重新选择')
+    if any('shared_quota' in row for row in selected):
+        raise ValueError('共享计量订阅需通过共享账本处理')
+
+    defaults = subs.read_defaults(base)
+    defaults['stats_refresh_minutes'] = 0
+    state_path = Path(base, '.nft_state.yaml')
+    state = subs.load_yaml(state_path)
+    if not isinstance(state.get('counters'), dict):
+        raise ValueError('缺少有效的 nft 计量基线，复位已取消')
+    previous = state['counters']
+    counters = subs.nft_byte_counters(json.loads(stats.nft_dump_json()))
+    original = stats.current_disabled_set()
+    desired = original.copy()
+    documents = []
+    today = date.today()
+    for row in selected:
+        port = int(row['port'])
+        keys = (f'c-in-{port}', f'c-out-{port}')
+        if any(key not in counters or key not in previous for key in keys):
+            raise ValueError(f"{row['name']} 的端口计数或基线缺失，复位已取消")
+
+        # 先结清复位前尚未入账的字节，再把本期清零。内核计数继续累加。
+        usage = row['usage']
+        usage['total_bytes'] += sum(subs.nft_counter_delta(counters[key], previous[key]) for key in keys)
+        usage['period_bytes'] = 0
+        reset_day = int(row.get('reset_day', defaults['reset_day']))
+        usage['period_started'] = subs.expected_period_start(today, reset_day).isoformat()
+        usage['last_at'] = subs.now_iso()
+        previous.update({key: counters[key] for key in keys})
+        row['disabled'] = subs.subscription_expired(row)
+        if row['disabled']:
+            desired.add(port)
+        else:
+            desired.discard(port)
+
+        candidate = subs._normalize_sub(row.copy(), defaults)
+        load_external(base, candidate, defaults, force=False)
+        documents.append(render_document(base, candidate, defaults))
+
+    documents.extend([(state_path, state), (subs.paths(base)['subs'], {'subscriptions': raw})])
+    publish_with_ports(base, documents, original, desired)
+    print(f'已复位 {len(selected)} 条订阅的本期用量')
 
 
 def expiry_date(text):
@@ -188,6 +243,8 @@ def main():
     expiry = commands.add_parser('expire-all', help='预览或设置现有订阅的统一到期日')
     expiry.add_argument('date', type=expiry_date)
     expiry.add_argument('--apply', action='store_true', help='应用修改，默认只预览')
+    reset = commands.add_parser('reset-usage', help='清零指定订阅的本期用量')
+    reset.add_argument('names', nargs='+')
     args = parser.parse_args()
     try:
         base = str(args.base.resolve(strict=True))
@@ -196,8 +253,10 @@ def main():
         with subscription_lock(base):
             if args.command == 'refresh':
                 refresh_one(base, args.name)
-            else:
+            elif args.command == 'expire-all':
                 set_expiry(base, args.date, args.apply)
+            else:
+                reset_usage(base, args.names)
     except ValueError as exc:
         parser.exit(1, f'{exc}\n')
     except (OSError, subprocess.SubprocessError):

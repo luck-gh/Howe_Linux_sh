@@ -2557,6 +2557,16 @@ def cmd_nft_disabled_ports(args):
     return 0
 
 
+def nft_byte_counters(data):
+    return {counter["name"]: int(counter.get("bytes", 0))
+            for entry in data.get("nftables", []) if (counter := entry.get("counter"))}
+
+
+def nft_counter_delta(current, previous):
+    # counter 被外部重建时从零起算。
+    return current - previous if current >= previous else current
+
+
 def cmd_usage_from_nft(args):
     """从 `nft -j list table inet clash_subs` 的 JSON 输出中读 counter，做差分入账。
     state 文件保存在 base/.nft_state.yaml，记录每个 counter 上次的 bytes 值。
@@ -2564,12 +2574,7 @@ def cmd_usage_from_nft(args):
     import json as _json
     raw = sys.stdin.read() if args.json == "-" else open(args.json).read()
     data = _json.loads(raw)
-    counters = {}
-    for entry in data.get("nftables", []):
-        c = entry.get("counter")
-        if not c:
-            continue
-        counters[c["name"]] = int(c.get("bytes", 0))
+    counters = nft_byte_counters(data)
 
     state_path = os.path.join(args.base, ".nft_state.yaml")
     state = load_yaml(state_path) or {}
@@ -2585,9 +2590,8 @@ def cmd_usage_from_nft(args):
         cout = counters.get(f"c-out-{port}", 0)
         pin = prev.get(f"c-in-{port}", 0)
         pout = prev.get(f"c-out-{port}", 0)
-        # 差分（counter 重置或回退则取当前值，不能为负）
-        din = max(0, cin - pin) if cin >= pin else cin
-        dout = max(0, cout - pout) if cout >= pout else cout
+        din = nft_counter_delta(cin, pin)
+        dout = nft_counter_delta(cout, pout)
         delta = din + dout
         if delta > 0:
             u = s["usage"]

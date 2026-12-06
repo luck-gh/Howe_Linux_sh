@@ -3,6 +3,7 @@
 from contextlib import redirect_stdout
 from datetime import date, timedelta
 import io
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -83,6 +84,73 @@ class SubscriptionManagementTests(unittest.TestCase):
         self.assertIn(self.future, self.outputs[0].read_text(encoding='utf-8'))
         self.assertIn('流量用完', self.outputs[1].read_text(encoding='utf-8'))
         ports.assert_called_once_with({13443}, {13444})
+
+    def snapshot(self, **overrides):
+        counters = {'c-in-13443': 110, 'c-out-13443': 90, 'c-in-13444': 220, 'c-out-13444': 180}
+        counters.update(overrides)
+        return json.dumps({'nftables': [{'counter': {'name': key, 'bytes': total}}
+                                        for key, total in counters.items()]})
+
+    def test_usage_reset_settles_tail_and_only_counts_new_traffic_next_time(self):
+        state_path = Path(self.base, '.nft_state.yaml')
+        baseline = {'c-in-13443': 100, 'c-out-13443': 70, 'c-in-13444': 200, 'c-out-13444': 140}
+        manage.subs.dump_yaml(str(state_path), {'counters': baseline})
+        before = manage.subs.read_subs(self.base)
+        before[1]['usage']['total_bytes'] = 2 * 1024 ** 3
+        manage.subs.write_subs(self.base, before)
+        other_output = self.outputs[0].read_bytes()
+        with patch.object(manage, 'PRODUCTION_BASE', Path(self.base)), \
+                patch.object(manage.stats, 'nft_dump_json', return_value=self.snapshot()), \
+                patch.object(manage.stats, 'current_disabled_set', return_value={13443, 13444}), \
+                patch.object(manage, 'change_ports') as ports, redirect_stdout(io.StringIO()):
+            manage.reset_usage(self.base, ['second', 'second'])
+
+        after = manage.subs.read_subs(self.base)
+        self.assertEqual(after[0], before[0])
+        self.assertEqual(self.outputs[0].read_bytes(), other_output)
+        self.assertEqual(after[1]['usage']['total_bytes'], 2 * 1024 ** 3 + 60)
+        self.assertEqual(after[1]['usage']['period_bytes'], 0)
+        self.assertEqual(after[1]['usage']['period_started'], before[1]['usage']['period_started'])
+        self.assertEqual(after[1]['expire'], before[1]['expire'])
+        self.assertNotIn('流量用完', self.outputs[1].read_text(encoding='utf-8'))
+        self.assertEqual(manage.subs.load_yaml(state_path)['counters'],
+                         {**baseline, 'c-in-13444': 220, 'c-out-13444': 180})
+        ports.assert_called_once_with({13443, 13444}, {13443})
+
+        with patch.object(sys, 'stdin', io.StringIO(self.snapshot(**{'c-in-13444': 223, 'c-out-13444': 184}))):
+            self.command('usage-from-nft', '--json', '-')
+        records = manage.subs.read_subs(self.base)
+        self.assertEqual(records[1]['usage']['period_bytes'], 7)
+        self.assertEqual(records[1]['usage']['total_bytes'], 2 * 1024 ** 3 + 67)
+
+    def test_batch_reset_keeps_expired_subscription_disabled(self):
+        state_path = Path(self.base, '.nft_state.yaml')
+        baseline = manage.subs.nft_byte_counters(json.loads(self.snapshot()))
+        manage.subs.dump_yaml(str(state_path), {'counters': baseline})
+        rows = manage.subs.read_subs(self.base)
+        rows[1]['usage']['period_started'] = (self.today - timedelta(days=40)).isoformat()
+        manage.subs.write_subs(self.base, rows)
+        with patch.object(manage, 'PRODUCTION_BASE', Path(self.base)), \
+                patch.object(manage.stats, 'nft_dump_json', return_value=self.snapshot()), \
+                patch.object(manage.stats, 'current_disabled_set', return_value={13443, 13444}), \
+                patch.object(manage, 'change_ports') as ports, redirect_stdout(io.StringIO()) as result:
+            manage.reset_usage(self.base, ['first', 'second'])
+        self.assertIn('已复位 2 条', result.getvalue())
+        rows = manage.subs.read_subs(self.base)
+        self.assertEqual([row['usage']['period_bytes'] for row in rows], [0, 0])
+        self.assertEqual([row['disabled'] for row in rows], [True, False])
+        self.assertEqual(rows[1]['usage']['period_started'],
+                         manage.subs.expected_period_start(self.today, rows[1]['reset_day']).isoformat())
+        ports.assert_called_once_with({13443, 13444}, {13443})
+
+    def test_reset_missing_baseline_refuses_to_change_any_subscription(self):
+        previous = self.path.read_bytes()
+        with patch.object(manage, 'PRODUCTION_BASE', Path(self.base)), \
+                patch.object(manage.stats, 'nft_dump_json') as nft, \
+                self.assertRaisesRegex(ValueError, '缺少有效的 nft 计量基线'):
+            manage.reset_usage(self.base, ['first'])
+        nft.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), previous)
 
     def test_publish_failure_restores_disabled_ports(self):
         old_content = self.path.read_bytes()

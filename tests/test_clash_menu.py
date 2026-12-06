@@ -170,6 +170,35 @@ class ClashMenuTests(unittest.TestCase):
         self.assertIn('987 GB', second.stdout)
         self.assertNotEqual(first.stdout, second.stdout)
 
+    def test_reset_usage_menu_accepts_several_numbers_or_all(self):
+        script = r'''
+source lib/utils.sh
+info() { printf '%s\n' "$*"; }
+python3() {
+  if [[ ${5:-} == reset-usage ]]; then
+    shift 6
+    printf 'RESET %s\n' "$@" >> "$MENU_TRACE"
+    printf '已复位 %s 条订阅的本期用量\n' "$#"
+    return 0
+  fi
+  "$MENU_PYTHON" "$@"
+}
+refresh_clash_subscription
+'''
+        for selection, confirmed, selected in (
+                ('1 3 1', 'y', [0, 2]), ('a', 'y', list(range(5))),
+                ('2', 'n', []), ('2 99', None, [])):
+            with self.subTest(selection=selection, confirmed=confirmed):
+                tail = '0\n' if selected else '\n0\n'
+                confirmation = f'{confirmed}\n' if confirmed is not None else ''
+                result, trace = self.fixture.run(script, f'3\nr\n{selection}\n{confirmation}{tail}')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([line for line in trace if line.startswith('RESET ')],
+                                 [f'RESET synthetic-{index}' for index in selected])
+                self.assertEqual(result.stdout.count('查询单条订阅'), 2)
+                if selected:
+                    self.assertIn(f'已复位 {len(selected)} 条订阅', result.stdout)
+
     def test_invalid_yaml_stops_before_edit_prompt(self):
         (self.fixture.pool/'subs.yaml').write_text('subscriptions: [broken', encoding='utf-8')
         result, trace = self.fixture.run()
