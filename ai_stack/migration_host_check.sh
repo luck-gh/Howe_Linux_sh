@@ -17,7 +17,7 @@ import subprocess
 
 
 SAFE = re.compile(r"[a-zA-Z][a-zA-Z0-9._+@-]{0,79}")
-UNIT = re.compile(r"([a-zA-Z][a-zA-Z0-9._-]{0,75})(?:@[^. ]*)?\.(service|timer)")
+UNIT = re.compile(r"([a-zA-Z][a-zA-Z0-9._-]{0,75})(?:@[^\s]*)?\.(service|timer)")
 KNOWN_AI = {
     "new-api": "new-api", "sub2api": "sub2api", "ai-db": "ai-db", "ai-redis": "ai-redis",
     "9router": "9router", "nrouter": "9router", "kiro-rs": "kiro-rs",
@@ -126,11 +126,28 @@ def systemd():
         print(f"unit={name} package={package} state={state} script={script} count={count}")
     print(" ".join(f"{label}={counts[label]}" for label in
                    ("remaining", "frp", "clash", "caddy", "docker-infra", "unparsed")))
-    user_roots = [Path("/etc/systemd/user"), Path("/root/.config/systemd/user"),
-                  *Path("/home").glob("*/.config/systemd/user")]
-    user_entries = sum(1 for root in user_roots for pattern in ("*.wants/*.service", "*.wants/*.timer")
-                       for path in root.glob(pattern))
-    print(f"user_enable_links={user_entries}")
+
+
+def user_systemd():
+    print("[user_systemd_enable_links]")
+    roots = [Path("/etc/systemd/user"), Path("/root/.config/systemd/user"),
+             *Path("/home").glob("*/.config/systemd/user")]
+    infrastructure = {"dbus.service", "gpg-agent.service", "pipewire.service", "pipewire-pulse.service",
+                      "wireplumber.service", "xdg-user-dirs.service", "systemd-tmpfiles-clean.timer",
+                      "systemd-tmpfiles-setup.service"}
+    grouped = Counter()
+    total = 0
+    for root in roots:
+        for pattern in ("*.wants/*.service", "*.wants/*.timer", "*.requires/*.service", "*.requires/*.timer"):
+            for path in root.glob(pattern):
+                total += 1
+                name = name_of_unit(path.name)
+                if name:
+                    category = "user-infra" if name in infrastructure else family(name)
+                    grouped[name, category] += 1
+    for (name, category), count in sorted(grouped.items()):
+        print(f"unit={name} category={category} count={count}")
+    print(f"user_enable_links={total} unparsed={total - sum(grouped.values())}")
 
 
 def script_ref(raw):
@@ -218,6 +235,7 @@ def docker():
 
 
 systemd()
+user_systemd()
 cron()
 docker()
 print("[claude_cli]")

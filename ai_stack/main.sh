@@ -410,6 +410,36 @@ _agent_run_update() {
   esac
 }
 
+claude_install_exact() {
+  if [[ "$#" -ne 1 || ! "${1:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    warn "用法：bash ai_stack/ai-stack-setup.sh claude-version 2.1.326"
+    return 2
+  fi
+  local _target="$1" _cur _method _got _before=0 _after=0
+  local _pkg="@anthropic-ai/claude-code"
+  command -v claude >/dev/null || { warn "当前用户没有已安装的 Claude Code"; return 1; }
+  _cur=$(_agent_cur_ver claude) || { warn "无法读取当前 Claude Code 版本"; return 1; }
+  _method=$(_agent_install_method claude "$_pkg")
+  case "$_method" in
+    native|npm) ;;
+    *) warn "无法确认现有 Claude Code 安装方式，已停止"; return 1 ;;
+  esac
+  timeout 12 claude auth status </dev/null >/dev/null 2>&1 || _before=$?
+  (( _before <= 1 )) || { warn "无法核对当前用户的 Claude Code 登录状态"; return 1; }
+  if [[ "$_cur" != "$_target" ]]; then
+    if ! CI=1 DISABLE_AUTOUPDATER=1 _agent_run_update claude "$_pkg" "$_method" "$_target" </dev/null >/dev/null 2>&1; then
+      warn "Claude Code 安装目标版本失败"
+      return 1
+    fi
+    hash -r
+  fi
+  _got=$(_agent_cur_ver claude) || return 1
+  [[ "$_got" == "$_target" ]] || { warn "当前生效的 Claude Code 版本未达到目标"; return 1; }
+  timeout 12 claude auth status </dev/null >/dev/null 2>&1 || _after=$?
+  [[ "$_after" == "$_before" ]] || { warn "安装后 Claude Code 的登录状态核验未通过"; return 1; }
+  log "Claude Code：${_cur} → ${_got}（${_method}，登录状态核对通过）"
+}
+
 # 官方安装器装的 Claude Code 会后台自动更新，回退后需关掉，否则会被自动升回最新版
 _claude_autoupdate_lock() {
   local _f="$HOME/.claude/settings.json" _tmp
@@ -725,6 +755,11 @@ ai_agent_menu() {
 # 主入口（第一页面）
 # ═══════════════════════════════════════════════════════════════════
 main() {
+  if [[ "${1:-}" == "claude-version" ]]; then
+    shift
+    claude_install_exact "$@"
+    return $?
+  fi
   [[ $EUID -ne 0 ]] && err "请用 root 运行：sudo bash $0"
   [[ -f /etc/os-release ]] || err "无法识别操作系统"
   print_header "AI 服务栈 — 查询当前状态"
