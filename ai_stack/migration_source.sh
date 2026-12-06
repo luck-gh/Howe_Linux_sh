@@ -5,11 +5,24 @@ umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+stop_contract() {
+  # 未显式设置 StopSignal 的容器会省略该 JSON 字段, Docker 的默认停止信号为 SIGTERM.
+  timeout 5 docker inspect --format '{{.Id}} {{or (index .Config "StopSignal") "SIGTERM"}} {{.State.Status}} {{.RestartCount}}' "$1"
+}
 if [[ ${1:-} == help || $# == 0 ]]; then
   printf '%s\n' '用法: migration_source.sh online NEW_PRIVATE_ARTIFACT.tar' \
     '      migration_source.sh final NEW_PRIVATE_ARTIFACT.tar TARGET_SHA256 FENCE_DIRECTORY DRAIN_SECONDS DEADLINE_EPOCH READINESS_JSON' \
-    '      migration_source.sh check-ingress' \
+    '      migration_source.sh check-ingress | check-stop' \
     '仅在保全完整后发布 tar. 失败明细留在 root 私有的临时目录.'
+  exit 0
+fi
+if [[ $# == 1 && $1 == check-stop ]]; then
+  for container in new-api sub2api 9router kiro-rs; do
+    actual=$(stop_contract "$container")
+    read -r identity signal status restarts <<< "$actual"
+    [[ $identity =~ ^[0-9a-f]{64}$ && $signal =~ ^(SIGTERM|TERM|15)$ && $status == running && $restarts =~ ^[0-9]+$ ]] || exit 1
+    printf 'AI_GRACEFUL_STOP_CHECKED container=%s signal=%s\n' "$container" "$signal"
+  done
   exit 0
 fi
 if [[ $# == 1 && $1 == check-ingress ]]; then
@@ -133,7 +146,7 @@ raise SystemExit(0 if record["ID"] == identity and record["HasBeenManuallyStoppe
 stop_ai_gracefully() {
   local container state identity signal status restarts end rc signal_failed=0
   for container in "${ai_apps[@]}"; do
-    state=$(drain_cli docker inspect --format '{{.Id}} {{or .Config.StopSignal "SIGTERM"}} {{.State.Status}} {{.RestartCount}}' "$container") || return 1
+    state=$(stop_contract "$container") || return 1
     read -r identity signal status restarts <<< "$state"
     if [[ ! $identity =~ ^[0-9a-f]{64}$ || $status != running || ! $restarts =~ ^[0-9]+$ ||
           ( $signal != SIGTERM && $signal != TERM && $signal != 15 ) ]]; then

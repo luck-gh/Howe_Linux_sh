@@ -34,6 +34,7 @@ case "$role:$#" in
         ready="$base/readiness.json"
         [[ ! -e "$full" && ! -e "$base/outgoing-final/artifact.tar" && ! -e "$base/write-release.json" ]]
         phase preflight
+        bash "$module/migration_source.sh" check-stop
         python3 -B "$module/migration_window.py" prepare "$ready" "$target_id" "$deadline"
         python3 -B "$module/migration_caddyfile.py" check-live "$source_fence"
         trap recover_source EXIT
