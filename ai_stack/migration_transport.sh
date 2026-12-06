@@ -6,19 +6,35 @@ export LC_ALL=C
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 base=/var/lib/howe-migration
-runner=$base/migration_transport.sh
-outgoing=$base/outgoing/artifact.tar
-seal_file=$base/outgoing/.transport-seal
-incoming=$base/incoming/artifact.tar
-incoming_digest=$base/incoming/artifact.tar.sha256
-partial=$base/incoming/.artifact.part
-partial_digest=$base/incoming/.sha256.part
-credentials=$base/transport-client
 keys=/root/.ssh/authorized_keys
-marker=howe-migration-transport-v1
-unit=howe-migration-transport.service
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+generation() {
+    local suffix=
+    transport_generation=$1
+    generation_args=()
+    if [[ "$1" != online ]]; then suffix="-$1"; generation_args=("$1"); fi
+    runner=$base/migration_transport$suffix.sh
+    forced_runner=$runner
+    if [[ "$1" != online ]]; then forced_runner="$runner $1"; fi
+    outgoing=$base/outgoing$suffix/artifact.tar
+    seal_file=$base/outgoing$suffix/.transport-seal
+    incoming_dir=$base/incoming$suffix
+    incoming=$incoming_dir/artifact.tar
+    incoming_digest=$incoming.sha256
+    partial=$incoming_dir/.artifact.part
+    partial_digest=$incoming_dir/.sha256.part
+    reconstructed=$incoming_dir/.reconstructed.part
+    credentials=$base/transport-client$suffix
+    marker=howe-migration-transport-v1$suffix
+    unit=howe-migration-transport$suffix.service
+    transport_lock=$base/.transport$suffix-lock
+}
+
+generation online
+machine_id() { sha256sum /etc/machine-id | cut -d' ' -f1; }
+check_identity() { [[ "$1" =~ ^[0-9a-f]{64}$ && "$1" != "$(machine_id)" ]] || fail 'invalid peer machine identity'; }
 
 # 每次阻塞操作使用剩余预算，完成时再核对时钟。
 remaining() {
@@ -53,6 +69,15 @@ private_file() {
 install_runner() {
     local tmp source=${BASH_SOURCE[0]}
     [[ -f "$source" ]] || fail 'invoke this entrypoint from an approved script file'
+    if [[ "$transport_generation" == final ]]; then
+        local dir helper
+        dir=$(dirname -- "$source")
+        for helper in migration_delta.py migration_lease.py migration_window.py; do
+            tmp=$(mktemp "$base/.helper.XXXXXXXX")
+            install -m 600 -- "$dir/$helper" "$tmp"
+            mv -fT -- "$tmp" "$base/$helper"
+        done
+    fi
     tmp=$(mktemp "$base/.runner.XXXXXXXX")
     install -m 700 -- "$source" "$tmp"
     mv -fT -- "$tmp" "$runner"
@@ -60,7 +85,7 @@ install_runner() {
 
 lock_transport() {
     # 保持描述符打开直至本次入口结束。
-    exec 9>>"$base/.transport-lock"
+    exec 9>>"$transport_lock"
     flock -n 9 || fail 'another transport operation is active'
 }
 
@@ -78,14 +103,20 @@ read_public_key() {
 }
 
 init_target() {
-    local trusted tmp
+    local trusted tmp source_id=${2:-}
     trusted=$(read_public_key "$1")
+    if [[ "$transport_generation" == final ]]; then check_identity "$source_id"; fi
     if [[ -d "$credentials" ]]; then
         private_dir "$credentials"
         private_file "$credentials/known_hosts"
         [[ "$(cat "$credentials/known_hosts")" == "howe-migration-source $trusted" ]] ||
             fail 'pinned source key differs from existing pin'
         private_file "$credentials/key"
+        if [[ "$transport_generation" == final ]]; then
+            private_file "$credentials/source-machine"
+            [[ "$(cat "$credentials/source-machine")" == "$source_id" ]] || fail 'source machine enrollment differs'
+            install_runner
+        fi
         cat "$credentials/key.pub"
         return
     fi
@@ -94,6 +125,9 @@ init_target() {
     trap 'rm -rf -- "$tmp"' RETURN
     ssh-keygen -q -t ed25519 -N '' -C "$marker" -f "$tmp/key"
     printf 'howe-migration-source %s\n' "$trusted" > "$tmp/known_hosts"
+    if [[ "$transport_generation" == final ]]; then
+        printf '%s\n' "$source_id" > "$tmp/source-machine"
+    fi
     ssh-keygen -l -f "$tmp/known_hosts" >/dev/null
     mv -T -- "$tmp" "$credentials"
     trap - RETURN
@@ -109,14 +143,26 @@ check_keys_file() {
 }
 
 authorize() {
-    local key end=$2 expiry line
+    local key end=$2 expiry line target_id=${3:-} enrollment
     remaining "$end" >/dev/null
     key=$(read_public_key "$1")
     expiry=$(date -u -d "@$end" +%Y%m%d%H%M%SZ)
+    lock_authorizations
     check_keys_file
+    if [[ "$transport_generation" == final ]]; then
+        check_identity "$target_id"
+        private_dir "$base/outgoing-final"
+        enrollment=$base/outgoing-final/.target-machine
+        if [[ -e "$enrollment" || -L "$enrollment" ]]; then
+            private_file "$enrollment"
+            [[ "$(cat "$enrollment")" == "$target_id" ]] || fail 'target machine enrollment differs'
+        else
+            printf '%s\n' "$target_id" > "$enrollment"
+        fi
+    fi
     install_runner
     printf -v line 'restrict,expiry-time="%s",command="/bin/bash %s serve %s" %s %s' \
-        "$expiry" "$runner" "$end" "$key" "$marker"
+        "$expiry" "$forced_runner" "$end" "$key" "$marker"
     if grep -Fxq -- "$line" "$keys"; then
         echo 'authorization=present'
         return
@@ -132,11 +178,12 @@ authorize() {
 
 revoke() {
     local tmp
+    lock_authorizations
     [[ -e "$keys" ]] || { echo 'authorization=absent'; return; }
     check_keys_file
     # 撤销只删本入口生成的行。已有键及其选项不作重写。
     tmp=$(mktemp /root/.ssh/.howe-migration-keys.XXXXXXXX)
-    awk -v runner="$runner" -v marker="$marker" '
+    awk -v runner="$forced_runner" -v marker="$marker" '
         index($0,"restrict,expiry-time=\"")==1 &&
         index($0, ",command=\"/bin/bash " runner " serve ") &&
         $(NF-2)=="ssh-ed25519" && $NF==marker {next}
@@ -152,32 +199,69 @@ revoke() {
     echo 'authorization=absent'
 }
 
+lock_authorizations() {
+    exec 8>>"$base/.transport-authorized-keys.lock"
+    flock -n 8 || fail 'another migration key change is active'
+}
+
 # 设备、inode、字节数、mtime 与 ctime 均须对应已算过摘要的同一打开文件。
 fingerprint() { stat -Lc '%d:%i:%s:%y:%z' -- "$1"; }
 
 seal_source() {
-    local end=$1 fd digest size facts tmp
+    local end=$1 kind=${2:-} fd digest size facts tmp manifest_id=
     remaining "$end" >/dev/null
-    private_dir "$base/outgoing"
+    private_dir "$(dirname -- "$outgoing")"
     private_file "$outgoing"
     exec {fd}<"$outgoing"
     facts=$(fingerprint "/proc/$$/fd/$fd")
+    if [[ "$transport_generation" == final ]]; then
+        [[ "$kind" == full || "$kind" == delta ]] || fail 'expected full or delta final artifact'
+        local target_id
+        local -a args=()
+        private_file "$base/outgoing-final/.target-machine"
+        target_id=$(cat "$base/outgoing-final/.target-machine")
+        [[ "$kind" != delta ]] || args=(--baseline "$base/outgoing/artifact.tar")
+        manifest_id=$(bounded "$end" python3 "$base/migration_delta.py" verify-final "$outgoing" \
+            "$(machine_id)" "$target_id" "${args[@]}")
+        [[ "$facts" == "$(fingerprint "$outgoing")" ]] || fail 'artifact changed while verifying final manifest'
+    fi
     size=$(stat -Lc '%s' "/proc/$$/fd/$fd")
     (( size > 0 )) || fail 'artifact is empty'
+    if [[ "$transport_generation" == final ]]; then
+        bounded "$end" python3 -B "$base/migration_window.py" check-wire "$end" "$size"
+    fi
     digest=$(bounded "$end" sha256sum <&"$fd")
     [[ "$facts" == "$(fingerprint "/proc/$$/fd/$fd")" ]] || fail 'artifact changed while sealing'
     remaining "$end" >/dev/null
-    tmp=$(mktemp "$base/outgoing/.seal.XXXXXXXX")
-    printf '%s %s %s\n%s\n' "$end" "${digest%% *}" "$size" "$facts" > "$tmp"
+    tmp=$(mktemp "$(dirname -- "$outgoing")/.seal.XXXXXXXX")
+    printf '%s %s %s %s %s\n%s\n' "$end" "${digest%% *}" "$size" "$kind" "$manifest_id" "$facts" > "$tmp"
     mv -fT -- "$tmp" "$seal_file"
     printf 'sealed_bytes=%s sha256=%s\n' "$size" "${digest%% *}"
 }
 
 serve() {
-    local end=$1 fd sealed_end digest size facts
+    local end=$1 fd sealed_end digest size facts kind manifest_id received=
     case "${SSH_ORIGINAL_COMMAND-}" in
         howe-migration-status|howe-migration-pull) ;;
-        *) fail 'operation denied' ;;
+        howe-migration-grant|howe-migration-grant-status)
+            [[ "$transport_generation" == final ]] || fail 'operation denied'
+            remaining "$end" >/dev/null
+            exec 7<"$base/source-cutover.lock"
+            bounded "$end" flock -s 7
+            if [[ "$SSH_ORIGINAL_COMMAND" == howe-migration-grant-status ]]; then
+                bounded "$end" python3 -B "$base/migration_lease.py" source-grant status
+            else
+                bounded "$end" python3 -B "$base/migration_lease.py" source-grant send
+            fi
+            return
+            ;;
+        *)
+            [[ "$transport_generation" == final &&
+                "${SSH_ORIGINAL_COMMAND-}" =~ ^howe-migration-received\ ([a-f0-9]{64})$ ]] || fail 'operation denied'
+            received=${BASH_REMATCH[1]}
+            exec 7<"$base/source-cutover.lock"
+            bounded "$end" flock -x 7
+            ;;
     esac
     remaining "$end" >/dev/null
     if [[ ! -e "$seal_file" && ! -L "$seal_file" &&
@@ -188,32 +272,52 @@ serve() {
     private_file "$seal_file"
     private_file "$outgoing"
     {
-        read -r sealed_end digest size
+        read -r sealed_end digest size kind manifest_id
         IFS= read -r facts
     } < "$seal_file"
     [[ "$sealed_end" == "$end" ]] || fail 'sealed deadline does not match authorization'
     exec {fd}<"$outgoing"
     [[ "$facts" == "$(fingerprint "/proc/$$/fd/$fd")" ]] || fail 'artifact changed after sealing'
+    if [[ -n "$received" ]]; then
+        [[ "$manifest_id" == "$received" ]] || fail 'target receipt differs from sealed manifest'
+        bounded "$end" python3 -B "$base/migration_lease.py" record-restored "$received"
+        return
+    fi
     if [[ "$SSH_ORIGINAL_COMMAND" == howe-migration-status ]]; then
         printf 'READY\n'
         return
     fi
-    printf '%s %s\n' "$digest" "$size"
+    if [[ "$transport_generation" == final ]]; then
+        [[ "$kind" == full || "$kind" == delta ]] || fail 'invalid final artifact seal'
+        exec 7<"$base/source-cutover.lock"
+        bounded "$end" flock -x 7
+        bounded "$end" python3 -B "$base/migration_window.py" reserve-wire "$end" "$size" "$digest"
+        exec 7<&-
+        printf '%s %s %s\n' "$digest" "$size" "$kind"
+    else
+        printf '%s %s\n' "$digest" "$size"
+    fi
     bounded "$end" cat <&"$fd"
 }
 
 receive() {
-    local partial=$1 header digest size available
+    local partial=$1 header digest size available kind
     IFS= read -r -n 96 header || fail 'missing transfer header'
-    [[ "$header" =~ ^([a-f0-9]{64})\ ([1-9][0-9]{0,14})$ ]] || fail 'invalid transfer header'
+    [[ "$header" =~ ^([a-f0-9]{64})\ ([1-9][0-9]{0,14})(\ (full|delta))?$ ]] || fail 'invalid transfer header'
     digest=${BASH_REMATCH[1]}
     size=${BASH_REMATCH[2]}
+    kind=${BASH_REMATCH[4]}
+    if [[ "$transport_generation" == final ]]; then
+        [[ -n "$kind" ]] || fail 'missing final artifact format'
+    else
+        [[ -z "$kind" ]] || fail 'unexpected final artifact format for online transfer'
+    fi
     available=$(df -Pk -- "$partial" | awk 'NR==2 {print $4}') || fail 'target disk space unknown'
     [[ "$available" =~ ^[0-9]+$ ]] || fail 'target disk space unknown'
     (( available * 1024 > size )) || fail 'insufficient target disk space'
     head -c "$((size+1))" > "$partial" || fail 'writing incoming artifact failed'
     [[ "$(stat -c %s -- "$partial")" == "$size" ]] || fail 'unexpected transfer size'
-    printf '%s\n' "$digest"
+    printf '%s %s\n' "$digest" "$kind"
 }
 
 valid_host() {
@@ -233,35 +337,24 @@ ssh_source() {
 }
 
 verify_completed() {
-    local line actual
-    private_file "$incoming"
-    private_file "$incoming_digest"
-    [[ "$(stat -c %s -- "$incoming_digest")" == 79 ]] || fail 'invalid completed digest record'
-    IFS= read -r line < "$incoming_digest" || fail 'invalid completed digest record'
+    local artifact=$1 checksum=$1.sha256 end=${2:-} line actual
+    private_file "$artifact"
+    private_file "$checksum"
+    [[ "$(stat -c %s -- "$checksum")" == 79 ]] || fail 'invalid completed digest record'
+    IFS= read -r line < "$checksum" || fail 'invalid completed digest record'
     [[ "$line" =~ ^[a-f0-9]{64}\ \ artifact\.tar$ ]] || fail 'invalid completed digest record'
-    actual=$(sha256sum < "$incoming")
+    if [[ -n "$end" ]]; then actual=$(bounded "$end" sha256sum < "$artifact")
+    else actual=$(sha256sum < "$artifact"); fi
     [[ "$line" == "${actual%% *}  artifact.tar" ]] || fail 'completed artifact digest mismatch'
 }
 
-pull() {
-    local host=$1 end=$2 digest actual ready seconds
-    valid_host "$host"
-    if [[ -e "$incoming" || -L "$incoming" ]]; then
-        verify_completed
-        echo 'transfer=already_complete'
-        return
-    fi
-    remaining "$end" >/dev/null
-    private_dir "$credentials"
-    private_file "$credentials/key"
-    private_file "$credentials/known_hosts"
-    private_dir "$base/incoming"
-    # 只等待源端通过已认证会话明确返回 WAIT。认证、协议或封包错误直接失败。
+wait_source_state() {
+    local host=$1 end=$2 operation=$3 ready seconds
     while :; do
-        ready=$(ssh_source "$end" "$host" howe-migration-status | head -c 16) ||
+        ready=$(ssh_source "$end" "$host" "$operation" | head -c 16) ||
             fail 'source readiness query failed'
         case "$ready" in
-            READY) break ;;
+            READY) return ;;
             WAIT)
                 seconds=$(remaining "$end")
                 (( seconds > 5 )) && seconds=5
@@ -270,17 +363,49 @@ pull() {
             *) fail 'invalid source readiness response' ;;
         esac
     done
-    rm -f -- "$partial" "$partial_digest"
+}
+
+pull() {
+    local host=$1 end=$2 header digest actual kind artifact
+    valid_host "$host"
+    if [[ -e "$incoming" || -L "$incoming" ]]; then
+        verify_completed "$incoming"
+        echo 'transfer=already_complete'
+        return
+    fi
+    remaining "$end" >/dev/null
+    private_dir "$credentials"
+    private_file "$credentials/key"
+    private_file "$credentials/known_hosts"
+    private_dir "$incoming_dir"
+    # 只等待源端通过已认证会话明确返回 WAIT。认证、协议或封包错误直接失败。
+    wait_source_state "$host" "$end" howe-migration-status
+    rm -f -- "$partial" "$partial_digest" "$reconstructed"
     : > "$partial"
-    trap 'rm -f -- "$partial" "$partial_digest"' EXIT
-    digest=$(ssh_source "$end" "$host" howe-migration-pull | receive "$partial")
+    trap 'rm -f -- "$partial" "$partial_digest" "$reconstructed"' EXIT
+    header=$(ssh_source "$end" "$host" howe-migration-pull | receive "$partial")
+    read -r digest kind <<< "$header"
     actual=$(bounded "$end" sha256sum < "$partial")
     [[ "${actual%% *}" == "$digest" ]] || fail 'transfer digest mismatch'
+    artifact=$partial
+    if [[ "$kind" == delta ]]; then
+        verify_completed "$base/incoming/artifact.tar" "$end"
+        bounded "$end" python3 "$base/migration_delta.py" assemble "$base/incoming/artifact.tar" "$partial" "$reconstructed"
+        artifact=$reconstructed
+        actual=$(bounded "$end" sha256sum < "$artifact")
+        digest=${actual%% *}
+    fi
+    if [[ "$transport_generation" == final ]]; then
+        private_file "$credentials/source-machine"
+        bounded "$end" python3 "$base/migration_delta.py" verify-final "$artifact" \
+            "$(cat "$credentials/source-machine")" "$(machine_id)" >/dev/null
+    fi
     printf '%s  artifact.tar\n' "$digest" > "$partial_digest"
     remaining "$end" >/dev/null
     # 先发布摘要，再以同目录原子 rename 发布完成标志。
     mv -fT -- "$partial_digest" "$incoming_digest"
-    mv -T -- "$partial" "$incoming"
+    mv -T -- "$artifact" "$incoming"
+    rm -f -- "$partial"
     trap - EXIT
     printf 'transfer=complete sha256=%s\n' "$digest"
 }
@@ -289,7 +414,7 @@ launch() {
     local host=$1 end=$2 seconds
     valid_host "$host"
     if [[ -e "$incoming" || -L "$incoming" ]]; then
-        verify_completed
+        verify_completed "$incoming"
         echo 'transfer=already_complete'
         return
     fi
@@ -302,14 +427,20 @@ launch() {
     if systemctl is-failed --quiet "$unit"; then systemctl reset-failed "$unit"; fi
     systemd-run --quiet --unit="$unit" --property="RuntimeMaxSec=${seconds}s" \
         --property=TimeoutStopSec=2s --property=KillMode=control-group \
-        /bin/bash "$runner" pull "$host" "$end"
+        /bin/bash "$runner" "${generation_args[@]}" pull "$host" "$end"
     echo 'transfer=launched'
 }
 
 status() {
-    local state
+    local state manifest
     if [[ -e "$incoming" || -L "$incoming" ]]; then
-        verify_completed
+        verify_completed "$incoming"
+        if [[ "$transport_generation" == final ]]; then
+            private_file "$credentials/source-machine"
+            manifest=$(python3 -B "$base/migration_delta.py" verify-final "$incoming" \
+                "$(cat "$credentials/source-machine")" "$(machine_id)")
+            printf 'final_manifest_sha256=%s\n' "$manifest"
+        fi
         printf 'transfer=complete bytes=%s\n' "$(stat -c %s -- "$incoming")"
     elif state=$(systemctl is-active "$unit"); then
         printf 'transfer=%s\n' "$state"
@@ -318,12 +449,57 @@ status() {
     fi
 }
 
+fetch_grant() {
+    local host=$1 end=$2 staging=$incoming_dir/.grant.part
+    valid_host "$host"
+    remaining "$end" >/dev/null
+    verify_completed "$incoming" "$end"
+    trap 'rm -f -- "$incoming_dir/.grant.part"' EXIT
+    ssh_source "$end" "$host" howe-migration-grant | head -c 1025 > "$staging"
+    bounded "$end" python3 -B "$base/migration_lease.py" accept "$staging"
+}
+
+release_source() {
+    local action=$1 fence=$2 end=$3 dir seconds
+    local receipt=$base/outgoing-final/.target-restored.sha256
+    if [[ "$action" == wait-release ]]; then
+        while [[ ! -e "$receipt" && ! -L "$receipt" ]]; do
+            seconds=$(remaining "$end")
+            (( seconds > 5 )) && seconds=5
+            sleep "$seconds"
+        done
+    fi
+    private_file "$receipt"
+    dir=$(dirname -- "${BASH_SOURCE[0]}")
+    bounded "$end" python3 -B "$dir/migration_lease.py" release "$fence" "$end" "$dir"
+}
+
+confirm_restored() {
+    local host=$1 end=$2 manifest response
+    valid_host "$host"
+    verify_completed "$incoming" "$end"
+    manifest=$(bounded "$end" python3 -B "$base/migration_lease.py" check-restored)
+    [[ "$manifest" =~ ^[a-f0-9]{64}$ ]] || fail 'target restored receipt returned an invalid digest'
+    response=$(ssh_source "$end" "$host" "howe-migration-received $manifest" | head -c 16) ||
+        fail 'source did not accept the target restoration receipt'
+    [[ "$response" == RECORDED ]] || fail 'invalid restored receipt response'
+    echo 'TARGET_RESTORATION_RECORDED_BY_SOURCE'
+}
+
 main() {
+    case "${1:-}" in
+        final) generation "$1"; shift ;;
+    esac
     local op=${1:-}
     [[ -z "$op" ]] || shift
     case "$op:$#" in
-        init-target:1|authorize:2|seal:1|launch:2|pull:2|status:0|revoke:0|serve:1) ;;
-        *) fail 'usage: migration_transport.sh {init-target HOST_KEY_FILE|authorize TARGET_PUBLIC_KEY_FILE DEADLINE_EPOCH|seal DEADLINE_EPOCH|launch SOURCE_HOST DEADLINE_EPOCH|status|revoke}' ;;
+        launch:2|pull:2|status:0|revoke:0|serve:1) ;;
+        init-target:1|authorize:2) [[ "$transport_generation" != final ]] || fail 'final transport requires peer machine enrollment' ;;
+        init-target:2|authorize:3) [[ "$transport_generation" == final ]] || fail 'peer machine enrollment applies to final only' ;;
+        seal:1) [[ "$transport_generation" != final ]] || fail 'final seal requires full or delta' ;;
+        seal:2) [[ "$transport_generation" == final ]] || fail 'online seal takes only the deadline' ;;
+        release:2|wait-release:2|confirm-restored:2|fetch-grant:2|wait-grant:2|check-grant:0) [[ "$transport_generation" == final ]] || fail 'write grant applies to final only' ;;
+        *) fail 'usage: migration_transport.sh [final] {init-target HOST_KEY_FILE [SOURCE_SHA256]|authorize TARGET_PUBLIC_KEY_FILE DEADLINE_EPOCH [TARGET_SHA256]|seal DEADLINE_EPOCH [full|delta]|launch SOURCE_HOST DEADLINE_EPOCH|status|revoke|confirm-restored SOURCE_HOST DEADLINE_EPOCH|wait-release FENCE_DIRECTORY DEADLINE_EPOCH|wait-grant SOURCE_HOST DEADLINE_EPOCH|check-grant}' ;;
     esac
     [[ "$EUID" == 0 ]] || fail 'transport requires root'
     if [[ "$op" == serve ]]; then serve "$@"; return; fi
@@ -337,6 +513,11 @@ main() {
         launch) launch "$@" ;;
         pull) pull "$@" ;;
         revoke) revoke ;;
+        release|wait-release) release_source "$op" "$@" ;;
+        confirm-restored) confirm_restored "$@" ;;
+        fetch-grant) fetch_grant "$@" ;;
+        wait-grant) valid_host "$1"; wait_source_state "$1" "$2" howe-migration-grant-status; fetch_grant "$@" ;;
+        check-grant) python3 -B "$base/migration_lease.py" check-target ;;
     esac
 }
 

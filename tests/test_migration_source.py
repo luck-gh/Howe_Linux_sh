@@ -40,7 +40,7 @@ class OnlinePreservationTest(unittest.TestCase):
             (stage / '.capture.log').write_text('private synthetic error')
             (stage / 'postgres').mkdir()
             (stage / 'postgres/newapi.dump').write_bytes(b'synthetic dump')
-            result = self.run_body(MANIFEST, directory)
+            result = self.run_body(MANIFEST, directory, 'online', '', '')
             self.assertEqual(result.returncode, 0, result.stderr)
             manifest = json.loads((stage / 'preservation.json').read_text())
             self.assertFalse(manifest['cross_service_consistent'])

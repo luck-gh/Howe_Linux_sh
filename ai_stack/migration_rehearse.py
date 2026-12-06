@@ -61,6 +61,11 @@ def copy_digest(stream, destination=None):
     return digest.hexdigest()
 
 
+def fingerprint(stream):
+    status = os.fstat(stream.fileno())
+    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns
+
+
 def extract_payload(archive, work):
     """只验证并提取本次演练所需素材, 拒绝任意归档路径、链接及重复成员."""
     members = {}
@@ -106,11 +111,14 @@ def verify(artifact, work):
         match = re.fullmatch(rb'([0-9a-f]{64})  ' + re.escape(os.fsencode(artifact.name)) + rb'\n', stream.read(256))
     require(match is not None, '传输摘要格式无效')
     with private_file(artifact) as stream:
+        original = fingerprint(stream)
         digest = copy_digest(stream)
         require(digest == match[1].decode('ascii'), '传输摘要不匹配')
         stream.seek(0)
         with tarfile.open(fileobj=stream, mode='r:') as archive:
-            return digest, extract_payload(archive, work)
+            images = extract_payload(archive, work)
+        require(fingerprint(stream) == original, '校验期间保全包发生变化')
+        return digest, images
 
 
 class Engine:

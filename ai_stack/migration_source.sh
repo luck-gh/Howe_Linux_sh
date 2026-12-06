@@ -7,11 +7,33 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ ${1:-} == help || $# == 0 ]]; then
   printf '%s\n' '用法: migration_source.sh online NEW_PRIVATE_ARTIFACT.tar' \
+    '      migration_source.sh final NEW_PRIVATE_ARTIFACT.tar TARGET_SHA256 FENCE_DIRECTORY DRAIN_SECONDS DEADLINE_EPOCH READINESS_JSON' \
+    '      migration_source.sh check-ingress' \
     '仅在保全完整后发布 tar. 失败明细留在 root 私有的临时目录.'
   exit 0
 fi
-[[ $# == 2 && $1 == online && $EUID == 0 ]] || { echo '要求 root 和 online NEW_PRIVATE_ARTIFACT.tar' >&2; exit 1; }
+if [[ $# == 1 && $1 == check-ingress ]]; then
+  exec python3 -B "$source_dir/migration_ingress.py"
+fi
+[[ $EUID == 0 && ( ( $# == 2 && $1 == online ) || ( $# == 7 && $1 == final ) ) ]] || {
+  echo '要求 root 和有效保全阶段参数, 请见 help' >&2; exit 1;
+}
+mode=$1
 point=$2
+base=/var/lib/howe-migration
+if [[ $mode == final ]]; then
+  source_id=$(sha256sum /etc/machine-id | cut -d' ' -f1)
+  target_id=$3 fence=$4 drain=$5 deadline=$6 readiness=$7
+  [[ $source_id =~ ^[0-9a-f]{64}$ && $target_id =~ ^[0-9a-f]{64}$ && $source_id != "$target_id" &&
+    $drain =~ ^[1-9][0-9]{0,4}$ && $deadline =~ ^[1-9][0-9]{0,9}$ ]] || exit 1
+  [[ -d $base && ! -L $base && $(stat -c '%u:%a' -- "$base") == 0:700 &&
+    ! -L $base/source-cutover.lock ]] || exit 1
+  exec {cutover_lock}>>"$base/source-cutover.lock"
+  flock -n "$cutover_lock" || { echo '源端切换动作正在执行' >&2; exit 1; }
+  [[ ! -e $base/write-release.json && ! -L $base/write-release.json ]] || { echo '源端已交出写权' >&2; exit 1; }
+  [[ -f $base/outgoing-final/.target-machine && ! -L $base/outgoing-final/.target-machine &&
+    $(cat "$base/outgoing-final/.target-machine") == "$target_id" ]] || { echo '目标主机尚未登记' >&2; exit 1; }
+fi
 [[ $point == /* && ! -e $point && ! -L $point && $(basename -- "$point") =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*\.tar$ ]] || exit 1
 parent=$(dirname -- "$point")
 [[ $(realpath -e -- "$parent") == "$parent" && $(stat -c '%u:%a' -- "$parent") == 0:700 ]] || {
@@ -39,6 +61,27 @@ phase_log() {
   phase=$1
   printf 'SOURCE_PRESERVATION phase=%s\n' "$phase" >&"$journal_stdout"
 }
+final_budget() {
+  local now
+  now=$(date +%s)
+  (( deadline > now )) || { echo '最终停写已超出截止时间' >&2; return 1; }
+  printf '%s\n' "$((deadline-now))"
+}
+final_run() {
+  local remaining
+  remaining=$(final_budget) || return 1
+  timeout -s KILL "$remaining" "$@"
+}
+capture_command() {
+  local seconds=$1 remaining
+  shift
+  if [[ $mode == final ]]; then
+    remaining=$(final_budget) || return 1
+    if (( remaining < seconds )); then seconds=$remaining; fi
+  fi
+  timeout -s KILL "$seconds" "$@"
+}
+check_fence() { final_run python3 -B "$source_dir/migration_caddyfile.py" check-fenced "$fence"; }
 capture() {
   local item=$1; shift
   if ( "$@" ); then
@@ -52,10 +95,13 @@ report_missing() { printf '%s\t%s\n' "$1" not-present >> "$stage/scope.tsv"; }
 
 # 容量按未压缩输入作保守预估. 不获取镜像、不自动清理空间.
 ai_paths=(new-api/data sub2api/data sub2api/config.yaml 9router/data kiro-rs/config ai-db/init-multi-db.sh)
-bytes=$(timeout 30 docker exec ai-db psql -U ai -d postgres -tAc "SELECT sum(pg_database_size(datname)) FROM pg_database WHERE datname IN ('newapi','sub2api');")
+bytes=$(capture_command 30 docker exec ai-db psql -U ai -d postgres -tAc "SELECT sum(pg_database_size(datname)) FROM pg_database WHERE datname IN ('newapi','sub2api');")
 [[ $bytes =~ ^[0-9]+$ && $bytes -gt 0 ]]
-capacity_paths=(/etc/caddy /var/lib/caddy /etc/sing-box /etc/frp)
-for path in "${ai_paths[@]}" clash caddy/Caddyfile docker-compose.yml .env ai-redis/data; do
+capacity_paths=()
+if [[ $mode == online ]]; then
+  capacity_paths=(/etc/caddy /var/lib/caddy /etc/sing-box /etc/frp "$BACKUP_AI_BASE/clash" "$BACKUP_AI_BASE/caddy/Caddyfile")
+fi
+for path in "${ai_paths[@]}" docker-compose.yml .env ai-redis/data; do
   capacity_paths+=("$BACKUP_AI_BASE/$path")
 done
 present_paths=()
@@ -67,10 +113,15 @@ available=$(df -B1 --output=avail -- "$parent" | tail -1)
 [[ $allocated =~ ^[0-9]+$ && $available =~ ^[[:space:]]*[0-9]+$ ]]
 (( available > 2 * (bytes + allocated) + 512 * 1024**2 ))
 
+if [[ $mode == final ]]; then
+  final_run python3 -B "$source_dir/migration_window.py" prepare "$readiness" "$target_id" "$deadline"
+  check_fence
+fi
+
 phase_log ai-configuration
 config_capture() {
-  timeout 120 python3 "$source_dir/migration_images.py" list > "$stage/images.json" || return 1
-  timeout 30 docker compose --project-directory "$BACKUP_AI_BASE" -f "$BACKUP_AI_BASE/docker-compose.yml" \
+  capture_command 120 python3 "$source_dir/migration_images.py" list > "$stage/images.json" || return 1
+  capture_command 30 docker compose --project-directory "$BACKUP_AI_BASE" -f "$BACKUP_AI_BASE/docker-compose.yml" \
     config --format json > "$stage/.compose.resolved" || return 1
   python3 - "$stage" "$BACKUP_AI_BASE" "${ai_paths[@]}" <<'PY' || return 1
 import json
@@ -100,26 +151,77 @@ override = {'services': {name: {'image': images[name], 'pull_policy': 'never'} f
 PY
   rm -- "$stage/.compose.resolved" || return 1
   [[ -f $BACKUP_AI_BASE/.env && ! -L $BACKUP_AI_BASE/.env && -f $BACKUP_AI_BASE/docker-compose.yml && ! -L $BACKUP_AI_BASE/docker-compose.yml ]] || return 1
-  _bk_do_ai_config "$stage"
+  _bk_do_ai_config "$stage" || return 1
+  if [[ $mode == final ]]; then
+    # 最终包统一由外层清单签封, 不携带独立备份命令的校验旁文件.
+    rm -- "$stage/ai-config.tar.gz.sha256" || return 1
+  fi
 }
 capture ai-config config_capture
+
+if [[ $mode == final ]]; then
+  final_run python3 -B "$source_dir/migration_ingress.py"
+  ! grep -q $'\tfailed$' "$stage/scope.tsv"
+  phase_log ai-drain
+  check_fence
+  drain_end=$(( $(date +%s) + drain ))
+  while :; do
+    established=$(final_run ss -Htn state established '( sport = :13000 or sport = :13001 or sport = :13002 or sport = :13003 )')
+    [[ -n $established ]] || break
+    (( $(date +%s) < drain_end )) || { echo '既有 AI 上游连接未排空' >&2; exit 1; }
+    sleep 1
+  done
+  check_fence
+  final_run docker compose --project-directory "$BACKUP_AI_BASE" -f "$BACKUP_AI_BASE/docker-compose.yml" \
+    stop --timeout -1 new-api sub2api 9router kiro-rs
+  stopped_apps() {
+    local container
+    for container in new-api sub2api 9router kiro-rs; do
+      [[ $(final_run docker inspect --format '{{.State.Running}}' "$container") == false ]] || return 1
+    done
+  }
+  pg_without_clients() {
+    [[ $(final_run docker exec ai-db psql -U ai -d postgres -tAc \
+      "SELECT (SELECT count(*) FROM pg_stat_activity WHERE backend_type IN ('client backend','logical replication worker') AND pid<>pg_backend_pid()) + (SELECT count(*) FROM pg_prepared_xacts);") == 0 ]]
+  }
+  stopped_apps
+  pg_without_clients
+fi
 
 phase_log postgres
 postgres_capture() {
   local db names
-  names=$(timeout 30 docker exec ai-db psql -U ai -d postgres -tAc \
+  names=$(capture_command 30 docker exec ai-db psql -U ai -d postgres -tAc \
     "SELECT datname FROM pg_database WHERE datname NOT IN ('postgres','template0','template1') ORDER BY datname;") || return 1
   [[ $names == $'newapi\nsub2api' ]] || return 1
   mkdir -- "$stage/postgres" || return 1
   for db in newapi sub2api; do
-    timeout 900 docker exec ai-db pg_dump -U ai -d "$db" -Fc --compress=1 > "$stage/postgres/$db.dump" || return 1
-    timeout 120 docker exec -i ai-db pg_restore --list < "$stage/postgres/$db.dump" > /dev/null || return 1
+    capture_command 900 docker exec ai-db pg_dump -U ai -d "$db" -Fc --compress=1 > "$stage/postgres/$db.dump" || return 1
+    capture_command 120 docker exec -i ai-db pg_restore --list < "$stage/postgres/$db.dump" > /dev/null || return 1
+    if [[ $mode == final ]]; then pg_without_clients || return 1; fi
   done
 }
 capture postgres postgres_capture
 
 phase_log redis
 redis_capture() {
+  if [[ $mode == final ]]; then
+    local clients rdb
+    clients=$(final_run docker exec ai-redis redis-cli --raw CLIENT LIST) || return 1
+    [[ $clients == id=* && $clients != *$'\n'* && $clients == *' cmd=client|list '* ]] || return 1
+    [[ $(final_run docker exec ai-redis redis-cli --raw CONFIG GET appendonly) == $'appendonly\nno' &&
+      $(final_run docker exec ai-redis redis-cli --raw CONFIG GET dir) == $'dir\n/data' &&
+      $(final_run docker exec ai-redis redis-cli --raw CONFIG GET dbfilename) == $'dbfilename\ndump.rdb' ]] || return 1
+    final_run docker exec ai-redis redis-cli SAVE | grep -Fxq OK || return 1
+    final_run docker exec ai-redis redis-check-rdb /data/dump.rdb >/dev/null || return 1
+    final_run docker stop --timeout -1 ai-redis >/dev/null || return 1
+    [[ $(final_run docker inspect --format '{{.State.Running}}' ai-redis) == false ]] || return 1
+    rdb=$BACKUP_AI_BASE/ai-redis/data/dump.rdb
+    [[ -f $rdb && $(realpath -e -- "$rdb") == "$rdb" ]] || return 1
+    final_run cp -- "$rdb" "$stage/redis.rdb" || return 1
+    [[ $(head -c 5 "$stage/redis.rdb") == REDIS && $(stat -c %s -- "$stage/redis.rdb") -gt 14 ]]
+    return
+  fi
   # 原生在线 RDB 先写普通文件, 供 Redis CLI 截掉 diskless 传输末尾标记.
   timeout 300 docker exec ai-redis sh -c '
     set -eu
@@ -140,11 +242,12 @@ application_capture() {
   for path in "${ai_paths[@]}"; do
     [[ -e $BACKUP_AI_BASE/$path && $(realpath -e -- "$BACKUP_AI_BASE/$path") == "$BACKUP_AI_BASE/$path" ]] || return 1
   done
-  timeout 600 tar --force-local -czf "$stage/ai-bind.tar.gz" -C "$BACKUP_AI_BASE" \
+  capture_command 600 tar --force-local -czf "$stage/ai-bind.tar.gz" -C "$BACKUP_AI_BASE" \
     --exclude='*/logs' -- "${ai_paths[@]}"
 }
 capture ai-bind application_capture
 
+if [[ $mode == online ]]; then
 phase_log proxy-and-services
 capture clash _bk_do_clash "$stage"
 capture singbox _bk_do_singbox "$stage"
@@ -190,13 +293,20 @@ inventory_capture() {
     | awk '{print $1}' > "$stage/active-units.txt"
 }
 capture nonstandard-inventory inventory_capture
+else
+  # 代理保留在源端直至单独交接; 最终 AI 包从不宣称可接管实时账本.
+  stopped_apps
+  pg_without_clients
+  [[ $(final_run docker inspect --format '{{.State.Running}}' ai-redis) == false ]]
+  check_fence
+fi
 
 phase_log seal
 if grep -q $'\tfailed$' "$stage/scope.tsv"; then
   printf '%s\n' 'SOURCE_PRESERVATION_INCOMPLETE_PRIVATE_STAGE_RETAINED' >&"$journal_stderr"
   exit 2
 fi
-python3 - "$stage" <<'PY'
+capture_command 600 python3 - "$stage" "$mode" "${source_id:-}" "${target_id:-}" <<'PY'
 import datetime
 import hashlib
 import json
@@ -217,13 +327,23 @@ manifest = {
     'format': 1, 'kind': 'online-preservation', 'created_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
     'cross_service_consistent': False, 'final_clash_metering': False, 'scope': scope, 'files': files,
 }
+if sys.argv[2] == 'final':
+    manifest.update(kind='final-ai-cutover', cross_service_consistent=True,
+                    source_machine=sys.argv[3], target_machine=sys.argv[4])
 (stage / 'preservation.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
 PY
 temp_artifact=$(mktemp "$parent/.archive-incomplete.XXXXXXXX")
-tar --force-local -cf "$temp_artifact" -C "$stage" --exclude='./.capture.log' .
-tar --force-local -tf "$temp_artifact" >/dev/null
+capture_command 600 tar --force-local -cf "$temp_artifact" -C "$stage" --exclude='./.capture.log' .
+capture_command 120 tar --force-local -tf "$temp_artifact" >/dev/null
+if [[ $mode == final ]]; then
+  final_run python3 -B "$source_dir/migration_delta.py" verify-final "$temp_artifact" "$source_id" "$target_id" >/dev/null
+  check_fence
+  stopped_apps
+  pg_without_clients
+  [[ $(final_run docker inspect --format '{{.State.Running}}' ai-redis) == false ]]
+fi
 # 同一文件系统独占发布. 并发出现的同名点保持原样.
 ln -T -- "$temp_artifact" "$point"
 rm -- "$temp_artifact"
 rm -r -- "$stage"
-printf '%s\n' 'SOURCE_PRESERVATION_PUBLISHED_ONLINE' >&"$journal_stdout"
+printf 'SOURCE_PRESERVATION_PUBLISHED_%s\n' "${mode^^}" >&"$journal_stdout"

@@ -4,6 +4,232 @@ set -uo pipefail
 export LC_ALL=C
 exec 2>/dev/null
 
+if [[ ${1:-} == --remaining ]]; then
+    # 明确约束输出。完整配置、argv、计划正文、用户实例和路径只供本机识别。
+    exec python3 -B - <<'PY'
+from collections import Counter
+from functools import lru_cache
+from pathlib import Path, PurePosixPath
+import re
+import shlex
+import shutil
+import subprocess
+
+
+SAFE = re.compile(r"[a-zA-Z][a-zA-Z0-9._+@-]{0,79}")
+UNIT = re.compile(r"([a-zA-Z][a-zA-Z0-9._-]{0,75})(?:@[^. ]*)?\.(service|timer)")
+KNOWN_AI = {
+    "new-api": "new-api", "sub2api": "sub2api", "ai-db": "ai-db", "ai-redis": "ai-redis",
+    "9router": "9router", "nrouter": "9router", "kiro-rs": "kiro-rs",
+}
+
+try:
+    private_names = {fields[0].lower() for line in Path("/etc/passwd").read_text(errors="replace").splitlines()
+                     if len(fields := line.split(":")) > 2 and fields[2].isdigit() and 1000 <= int(fields[2]) < 65534}
+except OSError:
+    private_names = set()
+
+
+def public_name(name):
+    pieces = set(re.findall(r"[a-z0-9]+", name.lower()))
+    return (SAFE.fullmatch(name) and not pieces & private_names and
+            not re.search(r"[a-zA-Z0-9]{28,}", name))
+
+
+def query(*argv, timeout=6):
+    try:
+        result = subprocess.run(argv, capture_output=True, timeout=timeout, check=False,
+                                text=True, errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def family(name):
+    prefix = name.split(".", 1)[0]
+    if prefix in {"frps", "frpc"}:
+        return "frp"
+    if prefix == "caddy":
+        return "caddy"
+    if prefix == "sing-box" or prefix.startswith(("clash-", "howe-clash-")):
+        return "clash"
+    if prefix in {"docker", "containerd"}:
+        return "docker-infra"
+    return "remaining"
+
+
+@lru_cache(maxsize=256)
+def owner(path):
+    if not path.startswith("/") or ".." in PurePosixPath(path).parts:
+        return "unknown"
+    if shutil.which("dpkg-query"):
+        candidates = (path, path.removeprefix("/usr")) if path.startswith("/usr/lib/systemd/") else (path,)
+        for candidate in candidates:
+            output = query("dpkg-query", "-S", "--", candidate, timeout=3)
+            if output:
+                package = output.partition(": ")[0].split(":", 1)[0]
+                return package if public_name(package) else "package-owned"
+    elif shutil.which("rpm"):
+        output = query("rpm", "-qf", "--qf", "%{NAME}", "--", path, timeout=3)
+        if output:
+            return output if public_name(output) else "package-owned"
+    return "local-or-unowned"
+
+
+def name_of_unit(raw):
+    match = UNIT.fullmatch(raw)
+    if not match:
+        return None
+    base, kind = match.groups()
+    if not public_name(base):
+        return None
+    return f"{base}{'@' if '@' in raw else ''}.{kind}"
+
+
+def systemd():
+    print("[remaining_systemd]")
+    active = query("systemctl", "list-units", "--all", "--type=service,timer", "--plain",
+                   "--no-legend", "--no-pager")
+    enabled = query("systemctl", "list-unit-files", "--type=service,timer", "--no-legend", "--no-pager")
+    if active is None or enabled is None:
+        print("systemd=unavailable")
+        return
+    units = {}
+    for line in active.splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and fields[2] in {"active", "activating", "failed"}:
+            units[fields[0]] = fields[2]
+    for line in enabled.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[1] in {"enabled", "enabled-runtime", "linked", "linked-runtime"}:
+            units.setdefault(fields[0], "enabled")
+    counts = Counter()
+    grouped = Counter()
+    for unit, state in sorted(units.items()):
+        normalized = name_of_unit(unit)
+        if normalized is None:
+            counts["unparsed"] += 1
+            continue
+        scope = family(normalized)
+        counts[scope] += 1
+        if scope != "remaining":
+            continue
+        path = query("systemctl", "show", "--property=FragmentPath", "--value", unit)
+        package = owner(path.strip()) if path else "unknown"
+        script = None
+        if package == "local-or-unowned" and normalized.endswith(".service"):
+            command = query("systemctl", "show", "--property=ExecStart", "--value", unit)
+            if command and (match := re.search(r"argv\[\]=(.*?)\s+;", command)):
+                script = script_ref(match[1])
+        grouped[normalized, package, state, script[0] if script else "-"] += 1
+    for (name, package, state, script), count in sorted(grouped.items()):
+        print(f"unit={name} package={package} state={state} script={script} count={count}")
+    print(" ".join(f"{label}={counts[label]}" for label in
+                   ("remaining", "frp", "clash", "caddy", "docker-infra", "unparsed")))
+    user_roots = [Path("/etc/systemd/user"), Path("/root/.config/systemd/user"),
+                  *Path("/home").glob("*/.config/systemd/user")]
+    user_entries = sum(1 for root in user_roots for pattern in ("*.wants/*.service", "*.wants/*.timer")
+                       for path in root.glob(pattern))
+    print(f"user_enable_links={user_entries}")
+
+
+def script_ref(raw):
+    try:
+        tokens = shlex.split(raw, comments=True)
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+    path = tokens[0]
+    if PurePosixPath(path).name in {"bash", "sh", "dash", "python", "python3", "perl", "ruby", "node"}:
+        if len(tokens) < 2 or not tokens[1].startswith("/"):
+            return None
+        path = tokens[1]
+    if not path.startswith("/"):
+        path = shutil.which(path) or ""
+    name = PurePosixPath(path).name
+    if not public_name(name):
+        return None
+    package = owner(path)
+    return (name, package) if package != "local-or-unowned" or name.endswith((".sh", ".py", ".pl", ".rb", ".js")) else None
+
+
+def cron():
+    print("[remaining_cron]")
+    paths = [(path, True) for path in (Path("/etc/crontab"), *Path("/etc/cron.d").glob("*"))]
+    paths += [(path, False) for pattern in ("*", "crontabs/*") for path in Path("/var/spool/cron").glob(pattern)]
+    counts = Counter()
+    scripts = Counter()
+    seen = set()
+    for path, system in paths:
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            st = path.stat()
+            if (st.st_dev, st.st_ino) in seen:
+                continue
+            content = path.read_text(errors="replace")
+        except OSError:
+            counts["unreadable_files"] += 1
+            continue
+        seen.add((st.st_dev, st.st_ino))
+        counts["readable_files"] += 1
+        for line in content.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or re.match(r"[a-zA-Z_][a-zA-Z_0-9]*\s*=", line):
+                continue
+            counts["jobs"] += 1
+            prefix = (1 if line.startswith("@") else 5) + int(system)
+            fields = line.split(maxsplit=prefix)
+            reference = script_ref(fields[prefix]) if len(fields) > prefix else None
+            if reference:
+                scripts[reference] += 1
+            else:
+                counts["unresolved_jobs"] += 1
+    for period in ("hourly", "daily", "weekly", "monthly"):
+        for path in Path(f"/etc/cron.{period}").glob("*"):
+            if path.is_file() and path.stat().st_mode & 0o111 and public_name(path.name):
+                scripts[path.name, owner(str(path))] += 1
+                counts["periodic_scripts"] += 1
+    for (name, package), count in sorted(scripts.items()):
+        print(f"script={name} package={package} count={count}")
+    print(" ".join(f"{key}={counts[key]}" for key in
+                   ("readable_files", "unreadable_files", "jobs", "unresolved_jobs", "periodic_scripts")))
+    at = query("atq") if shutil.which("atq") else ""
+    print(f"at_jobs={len(at.splitlines()) if at is not None else 'unavailable'}")
+
+
+def docker():
+    print("[remaining_docker]")
+    containers = query("docker", "ps", "-a", "--format", "{{.Names}}\t{{.State}}")
+    if containers is None:
+        print("docker=unavailable")
+        return
+    known = set()
+    counts = Counter()
+    for line in containers.splitlines():
+        name, sep, state = line.partition("\t")
+        if sep and name in KNOWN_AI:
+            if state == "running":
+                known.add(KNOWN_AI[name])
+        elif sep:
+            counts["running" if state == "running" else "other"] += 1
+    print(f"known_ai_running={len(known)} other_running={counts['running']} other_inactive={counts['other']}")
+
+
+systemd()
+cron()
+docker()
+print("[claude_cli]")
+if shutil.which("claude"):
+    result = query("claude", "--version")
+    version = re.match(r"\s*(\d+\.\d+\.\d+)\b", result or "")
+    print(f"version={version[1] if version else 'unavailable'}")
+else:
+    print("version=absent")
+PY
+fi
+
 section() { printf '\n[%s]\n' "$1"; }
 present() {
     if "$@"; then printf 'yes\n'; else printf 'no\n'; fi
