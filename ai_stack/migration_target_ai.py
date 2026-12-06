@@ -47,6 +47,8 @@ AI_CREDENTIAL_ENV = {'NEWAPI_TOKEN', 'S2A_JWT_SECRET', 'S2A_TOTP_KEY', 'AI_DB_PA
 CONFIG_FILES = ('docker-compose.yml', '.env', 'ai-db/init-multi-db.sh')
 CONFIG_MEMBERS = {'ai-config.tar.gz', 'ai-bind.tar.gz', 'compose.images.json', 'images.json'}
 LOGICAL_DBS = ('newapi', 'sub2api')
+PGDATA = '/var/lib/postgresql/data'
+PROJECT = 'ai-stack'
 
 
 class TargetError(Exception):
@@ -150,6 +152,15 @@ def unpack_online(work):
         copy_members(archive, entries, CONFIG_MEMBERS, work)
 
 
+def application_archive_filter(member, destination):
+    """拒绝设备与链接, 保留恢复后容器按原用户/组访问所需的权限."""
+    require(member.isreg() or member.isdir(), '业务归档含非普通文件或目录')
+    filtered = archive_filter(member, destination)
+    # 保留权限和目录的组继承/粘滞语义, 不保留文件 setuid/setgid 或目录 setuid.
+    mode = member.mode & (0o3777 if member.isdir() else 0o777)
+    return filtered.replace(mode=mode)
+
+
 def nested(src, destination, required, descendants):
     """限制业务归档成员白名单, 复用仓库归档权限/路径过滤."""
     names = set()
@@ -164,7 +175,8 @@ def nested(src, destination, required, descendants):
                     '业务目录有额外或重复项目')
             names.add(name)
         require(set(required).issubset(names), '业务目录缺少必需项目')
-        archive.extractall(destination, members=entries, filter=archive_filter, numeric_owner=True)
+        archive.extractall(destination, members=entries,
+                           filter=application_archive_filter if descendants else archive_filter, numeric_owner=True)
 
 
 def merged_env(source, target):
@@ -186,7 +198,7 @@ def merged_env(source, target):
 
 def compose(engine, work_file, env_file, *args, timeout=90):
     return engine.run('compose', '--project-directory', str(AI), '--env-file', str(env_file),
-                      '-f', str(work_file), '-p', 'ai-stack', *args, timeout=timeout).stdout
+                      '-f', str(work_file), '-p', PROJECT, *args, timeout=timeout).stdout
 
 
 def literal(value):
@@ -202,8 +214,17 @@ def literal(value):
 def validate_compose(document, images):
     services = document['services']
     require(set(services) == set(images) == set(SERVICES), '恢复 Compose 必须严格为六个 AI 服务')
-    require(set(document.get('networks', {})) == {'ai-stack'} and document['networks']['ai-stack']['name'] == 'ai-stack'
+    require(document.get('name', PROJECT) == PROJECT and set(document.get('networks', {})) == {PROJECT}
+            and document['networks'][PROJECT]['name'] == PROJECT and not document['networks'][PROJECT].get('external')
+            and document['networks'][PROJECT].get('driver', 'bridge') == 'bridge'
             and not any(document.get(key) for key in ('configs', 'secrets', 'volumes', 'include')), 'Compose 有未审核的共享资源')
+    pg = services['ai-db']
+    env = pg.get('environment', {})
+    require(env.get('PGDATA', PGDATA) == PGDATA and env.get('POSTGRES_USER') == 'ai'
+            and not any(pg.get(key) is not None for key in ('command', 'entrypoint', 'user', 'working_dir'))
+            and not any(key in env for key in ('POSTGRES_INITDB_ARGS', 'POSTGRES_INITDB_WALDIR', 'POSTGRES_HOST_AUTH_METHOD',
+                                               'POSTGRES_PASSWORD_FILE', 'POSTGRES_USER_FILE', 'POSTGRES_DB_FILE')),
+            'PostgreSQL 使用未支持的 PGDATA、用户、初始化环境或启动入口, 隔离恢复与正式启动无法等价')
     for name, service in services.items():
         require(service['container_name'] == name and set(service['networks']) == {'ai-stack'}
                 and not any(service.get(key) for key in ('privileged', 'network_mode', 'pid', 'ipc', 'devices', 'volumes_from',
@@ -258,6 +279,33 @@ def check_retry_containers(engine, document):
                 '恢复期间出现外部容器, 拒绝替换')
 
 
+def check_target_network(engine, network):
+    listed = engine.run('network', 'ls', '--no-trunc', '--format', '{{.ID}} {{.Name}}').stdout.decode().splitlines()
+    identities = [identity for identity, name in (line.split() for line in listed) if name == PROJECT]
+    require(len(identities) <= 1, '目标存在多个同名 ai-stack 网络')
+    if not identities:
+        return
+    current = json.loads(engine.run('network', 'inspect', identities[0]).stdout)[0]
+    labels = current.get('Labels') or {}
+    endpoints = {item['Name'] for item in (current.get('Containers') or {}).values()}
+    options = current.get('Options') or {}
+    require(current['Driver'] == 'bridge' and current['Scope'] == 'local' and not current['Internal']
+            and labels.get('com.docker.compose.project') == PROJECT and labels.get('com.docker.compose.network') == PROJECT
+            and endpoints.issubset(SERVICES) and options == (network.get('driver_opts') or {})
+            and all(options.get(key, 'nat') == 'nat' for key in ('com.docker.network.bridge.gateway_mode_ipv4',
+                                                              'com.docker.network.bridge.gateway_mode_ipv6'))
+            and not options.get('com.docker.network.bridge.trusted_host_interfaces'),
+            '原目标 ai-stack 网络不等同正常 Compose 网络, 停止并保留原网络')
+
+
+def check_pg_image(engine, image):
+    config = json.loads(engine.run('image', 'inspect', '--format', '{{json .Config}}', image).stdout)
+    env = dict(item.split('=', 1) for item in config['Env'])
+    require(env.get('PG_MAJOR') == '16' and env.get('PGDATA') == PGDATA and not config.get('User')
+            and config.get('Entrypoint') == ['docker-entrypoint.sh'] and config.get('Cmd') == ['postgres'],
+            '已缓存 PostgreSQL 不是受支持的官方 16 启动及数据目录契约')
+
+
 def pg_candidate(engine, work, service, image):
     env = service['environment']
     require(env['POSTGRES_USER'] == 'ai' and env['POSTGRES_PASSWORD'] and '\n' not in env['POSTGRES_PASSWORD'],
@@ -294,7 +342,8 @@ def pg_candidate(engine, work, service, image):
 
 
 def target_configuration(engine):
-    require(AI.resolve() == AI and AI.is_dir(), '目标没有受管 AI 根目录')
+    require(AI.resolve() == AI and AI.is_dir() and AI.stat().st_dev == AI.parent.stat().st_dev,
+            '目标没有同文件系统的受管 AI 根目录')
     old_env, old_compose = AI / '.env', AI / 'docker-compose.yml'
     require(all(path.is_file() and not path.is_symlink() for path in (old_env, old_compose)), '目标共享环境或管理 Compose 缺失')
     current = set(compose(engine, old_compose, old_env, 'config', '--services').decode().splitlines())
@@ -384,6 +433,8 @@ def validate_configuration(engine, work, old_env):
     override = json.loads((work / 'compose.images.json').read_text())
     require(override == {'services': {name: {'image': image, 'pull_policy': 'never'} for name, image in images.items()}}, '镜像锁两份记录不同')
     document = validate_compose(expanded, images)
+    check_target_network(engine, document['networks'][PROJECT])
+    check_pg_image(engine, images['ai-db'])
     compose_file = work / 'compose.json'
     compose_file.write_text(json.dumps(literal(document), indent=2) + '\n', encoding='utf-8')
     validated = json.loads(compose(engine, compose_file, env_file, 'config', '--format', 'json'))
@@ -593,6 +644,7 @@ def start(engine, fence):
         require(checksum(AI / '.env') == data['env_after'] and checksum(AI / 'docker-compose.yml') == data['compose_after'],
                 '稳定目录配置摘要已变化')
     document = json.loads(compose(engine, AI / 'docker-compose.yml', AI / '.env', 'config', '--format', 'json'))
+    check_target_network(engine, document['networks'][PROJECT])
     check_retry_containers(engine, document)
     require(check_fence(fence) == proof, '启动前目标围栏发生变化')
     compose(engine, AI / 'docker-compose.yml', AI / '.env', 'up', '-d', '--pull', 'never', '--wait', '--wait-timeout', '600',

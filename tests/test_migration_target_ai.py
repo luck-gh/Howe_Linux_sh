@@ -1,11 +1,13 @@
 import copy
 from io import BytesIO
+import json
 from pathlib import Path
 import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'ai_stack'))
@@ -21,6 +23,8 @@ def fixture():
                                      'read_only': read_only})
         if name in target.PORTS:
             entry['ports'] = [{'published': target.PORTS[name], 'target': 3000, 'host_ip': '0.0.0.0'}]
+        if name == 'ai-db':
+            entry['environment'] = {'POSTGRES_USER': 'ai'}
         services[name] = entry
     images = {name: f'example/{name}@sha256:' + 'a' * 64 for name in services}
     return {'services': services, 'networks': {'ai-stack': {'name': 'ai-stack'}}}, images
@@ -103,6 +107,58 @@ class TargetAIRecoveryTest(unittest.TestCase):
             with self.assertRaises(target.TargetError):
                 target.nested(archive_path, output, target.APP_FILES, True)
             self.assertEqual(list(output.iterdir()), [])
+
+    def test_postgres_contract_rejects_storage_and_entrypoint_drift_before_restore(self):
+        for field, value in [('PGDATA', '/var/lib/postgresql/data/other'), ('user', '1000'),
+                             ('command', ['postgres', '-c', 'data_directory=/other']),
+                             ('entrypoint', []), ('POSTGRES_INITDB_WALDIR', '/other')]:
+            with self.subTest(field=field):
+                document, images = fixture()
+                service = document['services']['ai-db']
+                recipient = service['environment'] if field.isupper() else service
+                recipient[field] = value
+                with self.assertRaisesRegex(target.TargetError, 'PGDATA'):
+                    target.validate_compose(document, images)
+
+    def test_postgres_image_contract_checks_defaults_from_cached_image(self):
+        config = {'Env': ['PG_MAJOR=16', 'PGDATA=/var/lib/postgresql/data'], 'User': '',
+                  'Entrypoint': ['docker-entrypoint.sh'], 'Cmd': ['postgres']}
+        engine = Mock()
+        engine.run.return_value = SimpleNamespace(stdout=json.dumps(config).encode())
+        target.check_pg_image(engine, 'fixture/postgres')
+        config['Env'][1] = 'PGDATA=/other'
+        engine.run.return_value = SimpleNamespace(stdout=json.dumps(config).encode())
+        with self.assertRaises(target.TargetError):
+            target.check_pg_image(engine, 'fixture/postgres')
+
+    def test_business_archive_retains_group_permissions_and_rejects_unsafe_members(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = tarfile.TarInfo('new-api/data')
+            directory.type = tarfile.DIRTYPE
+            directory.mode = 0o2770
+            directory.uid, directory.gid = 120, 230
+            accepted = target.application_archive_filter(directory, root)
+            self.assertEqual((accepted.mode, accepted.uid, accepted.gid), (0o2770, 120, 230))
+            ordinary = tarfile.TarInfo('new-api/data/config')
+            ordinary.mode = 0o6670
+            self.assertEqual(target.application_archive_filter(ordinary, root).mode, 0o670)
+            ordinary.type = tarfile.SYMTYPE
+            with self.assertRaises(target.TargetError):
+                target.application_archive_filter(ordinary, root)
+
+    def test_existing_network_must_carry_original_compose_labels(self):
+        network = {'Driver': 'bridge', 'Scope': 'local', 'Internal': False, 'Options': None,
+                   'Labels': {'com.docker.compose.network': 'ai-stack', 'com.docker.compose.project': 'ai-stack'},
+                   'Containers': {}}
+        engine = Mock()
+        engine.run.side_effect = [SimpleNamespace(stdout=b'networkid ai-stack\n'),
+                                  SimpleNamespace(stdout=json.dumps([network]).encode())]
+        target.check_target_network(engine, {})
+        network['Labels']['com.docker.compose.network'] = 'default'
+        engine.run.side_effect = [SimpleNamespace(stdout=b'networkid ai-stack\n'),
+                                  SimpleNamespace(stdout=json.dumps([network]).encode())]
+        with self.assertRaises(target.TargetError):
+            target.check_target_network(engine, {})
 
     def test_online_preflight_uses_same_validator_and_leaves_no_state_or_candidate(self):
         with tempfile.TemporaryDirectory() as temporary:
