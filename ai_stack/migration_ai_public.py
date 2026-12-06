@@ -468,11 +468,13 @@ def finish(directory, record, action, approval=None):
     if action == "accept":
         caddy.require(approval is not None, "缺少用户公网验收凭据")
         confirmation = json.loads(private_bytes(approval, 8192))
+        # 独立客户端通过四个原域名核对 Cloudflare 动态响应。旧路由已由签封配置读回逐项复核。
+        observed = confirmation.get("public_http", {})
         caddy.require(confirmation["transaction_sha256"] == caddy.sha(private_bytes(directory / "transaction.json", 16384))
-                      and confirmation.get("target_public_ai_verified") is True
-                      and confirmation.get("original_proxy_and_subscription_verified") is True
+                      and set(observed) == set(record["certificate_set"]) and all(
+                          row == {"status": 200, "cloudflare_edge": True, "uncached": True} for row in observed.values())
                       and state["phase"] == "applied" and disk == running == "after",
-                      "缺少源域名公网及原代理/订阅的独立验收")
+                      "缺少四个原 AI 域名的公网验收, 或磁盘与生效配置已偏离签封候选")
         state["phase"] = "accepted"
         caddy.atomic_write(path, (json.dumps(state) + "\n").encode())
         caddy.cmd("/usr/bin/systemctl", "disable", "--now", state["unit"] + ".timer")
