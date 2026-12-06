@@ -199,6 +199,32 @@ refresh_clash_subscription
                 if selected:
                     self.assertIn(f'已复位 {len(selected)} 条订阅', result.stdout)
 
+    def test_expiry_is_only_available_from_edit_menu(self):
+        script = r'''
+source lib/utils.sh
+info() { printf '%s\n' "$*"; }
+python3() {
+  if [[ ${5:-} == expire-all && ${7:-} == --apply ]]; then
+    printf 'APPLY %s\n' "$6" >> "$MENU_TRACE"
+    printf '已设置统一到期日 %s\n' "$6"
+    return 0
+  fi
+  "$MENU_PYTHON" "$@"
+}
+refresh_clash_subscription
+'''
+        before = self.fixture.snapshot()
+        for confirmed, tail in (('n', '\n0\n'), ('y', '0\n')):
+            with self.subTest(confirmed=confirmed):
+                result, trace = self.fixture.run(script, f'3\nd\n2099-11-30\n{confirmed}\n{tail}')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn('刷新单条订阅', result.stdout)
+                self.assertEqual(result.stdout.count('[d] 统一到期日'), 1)
+                self.assertIn('synthetic-4  2099-12-31 → 2099-11-30', result.stdout)
+                self.assertEqual(result.stdout.count('查询单条订阅'), 2)
+                self.assertEqual('APPLY 2099-11-30' in trace, confirmed == 'y')
+                self.assertEqual(self.fixture.snapshot(), before)
+
     def test_invalid_yaml_stops_before_edit_prompt(self):
         (self.fixture.pool/'subs.yaml').write_text('subscriptions: [broken', encoding='utf-8')
         result, trace = self.fixture.run()

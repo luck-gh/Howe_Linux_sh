@@ -342,9 +342,9 @@ _clash_menu_list() {
   echo -e "  ${DIM}URL 模板：https://${_host}/sub/<token>/<订阅名>.yaml${N}"
 }
 
-# 提示用户从 names 列表选择一条订阅，回显选中的名字
+# 选择一条订阅。编辑入口另提供批量操作。
 _clash_pick_one() {
-  local _prompt="$1" _out_var="$2" _reset_var=${3:-}
+  local _prompt="$1" _out_var="$2" _action_var=${3:-}
   local _names
   _names=$(_clash_query list --names) || return 1
   if [[ -z "$_names" ]]; then
@@ -362,18 +362,19 @@ _clash_pick_one() {
     _i=$((_i+1))
     printf "    ${W}[%d]${N} %s\n" "$_i" "$_n"
   done <<< "$_names"
-  if [[ -n "$_reset_var" ]]; then
+  if [[ -n "$_action_var" ]]; then
     echo -e "    ${W}[r]${N} 复位本期用量（单条 / 多条 / 全部）"
+    echo -e "    ${W}[d]${N} 统一到期日（全部现有订阅）"
   fi
   echo ""
   local _in
-  read -erp "  选择编号或直接输入名字（留空取消）：" _in
+  read -erp "  输入选项或订阅名（留空取消）：" _in
   if [[ -z "$_in" ]]; then
     eval "$_out_var=''"
     return 1
   fi
-  if [[ -n "$_reset_var" && ( "$_in" == r || "$_in" == R ) ]]; then
-    printf -v "$_reset_var" '%s' true
+  if [[ -n "$_action_var" && "${_in,,}" =~ ^[rd]$ ]]; then
+    printf -v "$_action_var" '%s' "${_in,,}"
     return 0
   fi
   if [[ "$_in" =~ ^[0-9]+$ ]] && (( _in >= 1 && _in <= ${#_arr[@]} )); then
@@ -605,12 +606,12 @@ _clash_field_loop() {
 # 子菜单：编辑
 _clash_menu_edit() {
   print_header "Clash 编辑订阅"
-  local _name _reset_requested=false
-  _clash_pick_one "选择要编辑的订阅" _name _reset_requested || return
-  if $_reset_requested; then
-    _clash_menu_reset_usage "$1"
-    return
-  fi
+  local _name _action=
+  _clash_pick_one "选择订阅或批量操作" _name _action || return
+  case "$_action" in
+    r) _clash_menu_reset_usage "$1"; return ;;
+    d) _clash_menu_expire_all "$1"; return ;;
+  esac
   [[ -z "$_name" ]] && { warn "已取消"; return; }
   _clash_query show "$_name" || return
 
@@ -696,6 +697,19 @@ _clash_menu_reset_usage() {
   $_confirm || return 0
   _message=$(python3 -B "$_AI_STACK_DIR/clash_subscription_manage.py" --base "$(_clash_dir)" \
     reset-usage -- "${_targets[@]}") || return 1
+  printf -v "$_result_var" '%s' "$_message"
+}
+
+_clash_menu_expire_all() {
+  print_header "Clash 统一到期日"
+  local _result_var=$1 _date _confirm _message
+  ask _date "所有现有订阅的新到期日 YYYY-MM-DD（留空取消）" || return 1
+  [[ -n "$_date" ]] || return 0
+  local -a _command=(python3 -B "$_AI_STACK_DIR/clash_subscription_manage.py" --base "$(_clash_dir)" expire-all "$_date")
+  "${_command[@]}" || return 1
+  askyn _confirm "应用以上到期日？已过期或超额的订阅将按规则停用" n || return 1
+  $_confirm || return 0
+  _message=$("${_command[@]}" --apply) || return 1
   printf -v "$_result_var" '%s' "$_message"
 }
 
@@ -924,27 +938,6 @@ _refresh_set_cache_hours() {
   else
     python3 "$(_clash_py)" --base "$(_clash_dir)" defaults --ip-quality-cache-hours "$_v" >/dev/null || return 1
     info "IP 质量缓存有效期已设置为: $_v 小时"
-  fi
-}
-
-_clash_menu_refresh_one() {
-  print_header "Clash 刷新单条订阅"
-  local _name
-  _clash_pick_one "选择要刷新的订阅" _name || return
-  [[ -n "$_name" ]] || return 0
-  python3 -B "$_AI_STACK_DIR/clash_subscription_manage.py" --base "$(_clash_dir)" refresh "$_name"
-}
-
-_clash_menu_expire_all() {
-  print_header "Clash 统一到期日"
-  local _date _confirm
-  ask _date "所有现有订阅的新到期日 YYYY-MM-DD（留空取消）" || return 1
-  [[ -n "$_date" ]] || return 0
-  local -a _command=(python3 -B "$_AI_STACK_DIR/clash_subscription_manage.py" --base "$(_clash_dir)" expire-all "$_date")
-  "${_command[@]}" || return 1
-  askyn _confirm "应用以上到期日？已过期或超额的订阅将按规则停用" n || return 1
-  if $_confirm; then
-    "${_command[@]}" --apply
   fi
 }
 
@@ -1817,7 +1810,7 @@ refresh_clash_subscription() {
     echo ""
     echo -e "    ${W}[1]${N} 查询单条订阅（含 token / URL / 最近统计用量）"
     echo -e "    ${W}[2]${N} 新增订阅"
-    echo -e "    ${W}[3]${N} 编辑订阅（配置 / 复位本期用量）"
+    echo -e "    ${W}[3]${N} 编辑订阅（配置 / 复位本期用量 / 统一到期日）"
     echo -e "    ${W}[4]${N} 删除订阅"
     echo -e "    ${W}[5]${N} 修改默认值"
     echo -e "    ${W}[6]${N} 刷新配置（自动刷新开关 / 间隔分钟数；0 = 关闭 timer，仅 serve 按需刷新）"
@@ -1826,8 +1819,6 @@ refresh_clash_subscription() {
     echo -e "    ${W}[9]${N} IP 检测（[自建]/[外购]/[静态] 节点名后缀质量分）"
     echo -e "    ${W}[10]${N} 服务包分流（静态 IP / 高速 / 默认代理）"
     echo -e "    ${W}[e]${N} 节点入口（稳定域名 / IP, 保留现有 SNI）"
-    echo -e "    ${W}[r]${N} 刷新单条订阅"
-    echo -e "    ${W}[d]${N} 统一到期日（全部现有订阅）"
     echo ""
     echo -e "    ${DIM}[0] 返回${N}"
     echo ""
@@ -1848,8 +1839,6 @@ refresh_clash_subscription() {
       9) _clash_menu_quality ;;
       10) _clash_menu_pack_routes ;;
       e|E) _clash_menu_node_endpoint || return 1 ;;
-      r|R) _clash_menu_refresh_one ;;
-      d|D) _clash_menu_expire_all ;;
       0|"") break ;;
       *) warn "无效选项" ;;
     esac

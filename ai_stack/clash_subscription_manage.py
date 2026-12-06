@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""刷新 Clash 订阅、统一到期日或复位本期用量。"""
+"""统一 Clash 订阅到期日或复位本期用量。"""
 
 import argparse
 from contextlib import contextmanager, ExitStack, redirect_stderr, redirect_stdout
@@ -66,12 +66,11 @@ def validate_external(result):
         raise ValueError('外购上游含 IP 连接地址')
 
 
-def load_external(base, subscription, defaults, *, force):
+def load_external(base, subscription, defaults):
     external = subs.resolve_external_url(subscription, defaults)
     if external:
         with redirect_stderr(io.StringIO()) as errors:
-            result = subs.fetch_external_yaml(external, base, 0, force=force, prefer_cache=not force,
-                                              validate=validate_external)
+            result = subs.fetch_external_yaml(external, base, 0, prefer_cache=True, validate=validate_external)
         if errors.getvalue() or result is None:
             raise ValueError('该订阅的外购上游刷新失败，已保留原订阅')
         validate_external(result)
@@ -86,21 +85,6 @@ def render_document(base, subscription, defaults):
     if any(has_ip_endpoint(node) for node in document['proxies']):
         raise ValueError('候选节点连接字段含 IP，已保留原订阅')
     return subs.output_path(base, subscription), document
-
-
-def refresh_one(base, name):
-    subscription = subs.find_sub(subs.read_subs_normalized(base), name)
-    if subscription is None:
-        raise ValueError('未找到该订阅')
-    defaults = subs.read_defaults(base)
-    load_external(base, subscription, defaults, force=True)
-    previous = subs._REFRESH_QUALITY_FLAG
-    subs._REFRESH_QUALITY_FLAG = True
-    try:
-        subs.publish_subscription_documents(base, [render_document(base, subscription, defaults)])
-    finally:
-        subs._REFRESH_QUALITY_FLAG = previous
-    print(f'已刷新 {name}')
 
 
 def expiry_candidate(base, value):
@@ -165,7 +149,7 @@ def set_expiry(base, value, apply):
     # 批量修改日期优先沿用已有外购和评分缓存。
     defaults['stats_refresh_minutes'] = 0
     for row in updated:
-        load_external(base, row, defaults, force=False)
+        load_external(base, row, defaults)
     documents = [render_document(base, row, defaults) for row in updated]
     documents.append((subs.paths(base)['subs'], {'subscriptions': raw}))
     publish_with_ports(base, documents, stats.current_disabled_set(), desired)
@@ -215,7 +199,7 @@ def reset_usage(base, names):
             desired.discard(port)
 
         candidate = subs._normalize_sub(row.copy(), defaults)
-        load_external(base, candidate, defaults, force=False)
+        load_external(base, candidate, defaults)
         documents.append(render_document(base, candidate, defaults))
 
     documents.extend([(state_path, state), (subs.paths(base)['subs'], {'subscriptions': raw})])
@@ -238,8 +222,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--base', type=Path, default=PRODUCTION_BASE)
     commands = parser.add_subparsers(dest='command', required=True)
-    refresh = commands.add_parser('refresh', help='重新生成一条订阅')
-    refresh.add_argument('name')
     expiry = commands.add_parser('expire-all', help='预览或设置现有订阅的统一到期日')
     expiry.add_argument('date', type=expiry_date)
     expiry.add_argument('--apply', action='store_true', help='应用修改，默认只预览')
@@ -251,9 +233,7 @@ def main():
         if not Path(base, 'subs.yaml').is_file():
             raise ValueError('订阅清单缺失')
         with subscription_lock(base):
-            if args.command == 'refresh':
-                refresh_one(base, args.name)
-            elif args.command == 'expire-all':
+            if args.command == 'expire-all':
                 set_expiry(base, args.date, args.apply)
             else:
                 reset_usage(base, args.names)

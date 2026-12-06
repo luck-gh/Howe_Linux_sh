@@ -1,4 +1,4 @@
-"""用合成订阅验证单独刷新、批量改期和失败恢复。"""
+"""用合成订阅验证批量改期、用量复位和失败恢复。"""
 
 from contextlib import redirect_stdout
 from datetime import date, timedelta
@@ -46,23 +46,6 @@ class SubscriptionManagementTests(unittest.TestCase):
         parsed = manage.subs.build_parser().parse_args(['--base', self.base, *args])
         with redirect_stdout(io.StringIO()):
             self.assertEqual(manage.subs.HANDLERS[parsed.cmd](parsed) or 0, 0)
-
-    def test_refresh_only_selected_subscription(self):
-        previous = self.path.read_bytes()
-        untouched = self.outputs[1].read_bytes()
-        url = 'https://upstream.example.com/sample'
-        node = {'name': 'sample (192.0.2.8)', 'type': 'ss', 'server': 'edge.example.com', 'port': 443,
-                'cipher': 'aes-128-gcm', 'password': 'synthetic'}
-        with patch.object(manage.subs, 'resolve_external_url',
-                          side_effect=lambda sub, _: url if sub['name'] == 'first' else None), \
-                patch.object(manage.subs, 'fetch_external_yaml', return_value={'proxies': [node]}) as fetch, \
-                redirect_stdout(io.StringIO()):
-            manage.refresh_one(self.base, 'first')
-        self.assertEqual(fetch.call_args_list[0], call(url, self.base, 0, force=True, prefer_cache=False,
-                                                      validate=manage.validate_external))
-        self.assertIn('edge.example.com', self.outputs[0].read_text(encoding='utf-8'))
-        self.assertEqual(self.outputs[1].read_bytes(), untouched)
-        self.assertEqual(self.path.read_bytes(), previous)
 
     def test_preview_is_read_only_and_expiry_preserves_usage(self):
         old_content = self.path.read_bytes()
@@ -169,19 +152,21 @@ class SubscriptionManagementTests(unittest.TestCase):
         node['ws-opts'] = {'headers': {'Host': '192.0.2.8:443'}}
         self.assertTrue(manage.has_ip_endpoint(node))
 
-    def test_ip_from_upstream_does_not_replace_existing_cache(self):
+    def test_ip_from_upstream_is_not_cached_during_expiry_update(self):
         url = 'https://upstream.example.com/rejected'
-        directory, cache, _ = manage.subs._external_cache_paths(self.base, url)
-        Path(directory).mkdir()
-        previous = b'proxies: [{name: valid, server: edge.example.com}]\n'
-        Path(cache).write_bytes(previous)
+        _, cache, _ = manage.subs._external_cache_paths(self.base, url)
+        previous = self.path.read_bytes()
         response = MagicMock()
         response.__enter__.return_value.read.return_value = b'proxies: [{name: bad, server: 192.0.2.8}]\n'
-        with patch.object(manage.subs, 'resolve_external_url', return_value=url), \
+        with patch.object(manage, 'PRODUCTION_BASE', Path(self.base)), \
+                patch.object(manage.subs, 'resolve_external_url', return_value=url), \
                 patch.object(manage.subs.urllib.request, 'urlopen', return_value=response), \
+                patch.object(manage, 'change_ports') as ports, \
                 self.assertRaises(ValueError):
-            manage.refresh_one(self.base, 'first')
-        self.assertEqual(Path(cache).read_bytes(), previous)
+            manage.set_expiry(self.base, self.future, True)
+        ports.assert_not_called()
+        self.assertFalse(Path(cache).exists())
+        self.assertEqual(self.path.read_bytes(), previous)
 
 
 if __name__ == '__main__':
