@@ -56,8 +56,9 @@ main() {
       ai-stack) mod_ai_stack_main ;;
       test)     mod_test_main ;;
       info)     preflight; show_system_info ;;
-      update-self) howe_update_self "${2:-$HOWE_DIR}" ;;
-      *)        echo "用法: $0 [system|memmgr|docker|security|network|ai-stack|test|info|update-self]" ;;
+      migration-status) shift; python3 -B "$HOWE_DIR/ai_stack/migration_status.py" "$@" ;;
+      update-self) howe_update_self "${2:-$HOWE_DIR}" "${3:-}" ;;
+      *)        echo "用法: $0 [system|memmgr|docker|security|network|ai-stack|test|info|migration-status|update-self]" ;;
     esac
     return
   fi
@@ -93,6 +94,7 @@ main() {
     echo "  5. 网络优化     （DNS / BBR / 内核调优）"
     echo "  6. AI 服务栈    （New-API / OpenWebUI / sing-box）"
     echo "  7. 网络测试     （IP 检测 / 回程路由 / 三网测速 / 性能）"
+    echo "  8. 迁移验收     （AI / FRP / Clash / 回退状态）"
     echo ""
     echo "  0. 退出"
     echo ""
@@ -107,6 +109,7 @@ main() {
       5) mod_network_main ;;
       6) mod_ai_stack_main ;;
       7) mod_test_main ;;
+      8) python3 -B "$HOWE_DIR/ai_stack/migration_status.py"; break_end ;;
       0) echo -e "\n  ${DIM}已退出${N}"; exit 0 ;;
     esac
   done

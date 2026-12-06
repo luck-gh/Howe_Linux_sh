@@ -33,3 +33,18 @@ git -C "$fixture/source" push -q origin main
 if howe_update_self "$fixture/target"; then exit 1; fi
 [[ "$(git -C "$fixture/target" rev-parse HEAD)" == "$local_head" ]]
 echo PASS_SELF_UPDATE_REFUSES_DIVERGENCE
+
+git -C "$fixture/source" switch -q -c migration/20261206
+printf migration > "$fixture/source/value"
+commit_fixture "$fixture/source" migration
+git -C "$fixture/source" push -q origin migration/20261206
+git clone -q -b main "$fixture/remote" "$fixture/migrated"
+howe_update_self "$fixture/migrated" migration/20261206
+[[ $(git -C "$fixture/migrated" branch --show-current) == migration/20261206 ]]
+cmp "$fixture/source/value" "$fixture/migrated/value"
+printf refreshed > "$fixture/source/value"
+commit_fixture "$fixture/source" refreshed
+git -C "$fixture/source" push -q origin migration/20261206
+howe_update_self "$fixture/migrated"
+cmp "$fixture/source/value" "$fixture/migrated/value"
+echo PASS_SELF_UPDATE_FOLLOWS_MIGRATION_BRANCH

@@ -8,15 +8,29 @@
 
 # ── 更新管理脚本 ──────────────────────────────────────────────────
 howe_update_self() {
-  local repo top status
+  local repo top status current branch upstream
   repo=$(cd "$1" && pwd -P) || return 1
   top=$(git -C "$repo" rev-parse --show-toplevel) || return 1
   [[ "$(cd "$top" && pwd -P)" == "$repo" ]] || return 1
-  [[ "$(git -C "$repo" branch --show-current)" == main ]] || { warn "脚本更新要求 main 分支"; return 1; }
+  current=$(git -C "$repo" symbolic-ref --quiet --short HEAD) || { warn "脚本更新要求在分支内执行"; return 1; }
+  branch=${2:-$current}
+  [[ $branch == main || $branch =~ ^migration/[0-9]{8}$ ]] || { warn "脚本更新支持 main 和 migration/YYYYMMDD 分支"; return 1; }
+  [[ $current == main || $current =~ ^migration/[0-9]{8}$ ]] || { warn "当前分支不是受管发布分支"; return 1; }
   status=$(git -C "$repo" status --porcelain) || return 1
   [[ -z "$status" ]] || { warn "仓库存在未提交改动, 已停止更新"; return 1; }
-  git -C "$repo" pull --ff-only origin main || return 1
-  log "管理脚本已更新, 请重新打开入口"
+  upstream="refs/remotes/origin/$branch"
+  git -C "$repo" fetch --no-tags origin "refs/heads/$branch:$upstream" || return 1
+  if [[ $current != "$branch" ]]; then
+    git -C "$repo" merge-base --is-ancestor HEAD "$upstream" || { warn "目标发布分支未包含当前版本, 已停止切换"; return 1; }
+    if git -C "$repo" show-ref --verify --quiet "refs/heads/$branch"; then
+      git -C "$repo" merge-base --is-ancestor "refs/heads/$branch" "$upstream" || return 1
+      git -C "$repo" switch "$branch" || return 1
+    else
+      git -C "$repo" switch --track -c "$branch" "origin/$branch" || return 1
+    fi
+  fi
+  git -C "$repo" merge --ff-only "$upstream" || return 1
+  log "管理脚本已更新 ($branch), 请重新打开入口"
 }
 
 # ── 修复 dpkg ─────────────────────────────────────────────────────
