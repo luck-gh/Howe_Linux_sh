@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -16,6 +17,7 @@ import tarfile
 import tempfile
 import time
 import uuid
+from urllib.parse import urlsplit
 
 from backup_archive import archive_filter
 import migration_caddyfile as caddy
@@ -30,6 +32,13 @@ FINAL = BASE / 'incoming-final/artifact.tar'
 ONLINE = BASE / 'incoming/artifact.tar'
 STATE = BASE / 'target-ai-state.json'
 PORTS = {'new-api': '13000', 'sub2api': '13001', 'kiro-rs': '13002', '9router': '13003'}
+LIVE_PATHS = {
+    'new-api': ('/api/status', '/api/user/self'),
+    'sub2api': ('/api/v1/settings/public', '/api/v1/auth/me'),
+    'kiro-rs': ('/admin', '/v1/models'),
+    '9router': ('/login', '/dashboard'),
+}
+HTTP_REDIRECTS = {301, 302, 303, 307, 308}
 DATA_DIRS = ('new-api', 'sub2api', '9router', 'kiro-rs', 'ai-db', 'ai-redis')
 APP_FILES = ('new-api/data', 'sub2api/data', 'sub2api/config.yaml', '9router/data', 'kiro-rs/config', 'ai-db/init-multi-db.sh')
 BINDINGS = {
@@ -261,6 +270,7 @@ def no_unexpected_containers(engine, started=False):
         require(item['State']['Running'] and item['Config']['Labels'].get('com.docker.compose.project') == 'ai-stack'
                 and endpoints == ([('127.0.0.1', PORTS[name])] if name in PORTS else []),
                 '恢复容器的运行状态、项目身份或回环绑定不符')
+    return metadata
 
 
 def check_retry_containers(engine, document):
@@ -661,10 +671,87 @@ def start(engine, fence):
         shutil.rmtree(candidate)
 
 
+def local_http(port, path):
+    connection = HTTPConnection('127.0.0.1', int(port), timeout=5)
+    try:
+        connection.request('GET', path, headers={'Connection': 'close'})
+        response = connection.getresponse()
+        try:
+            return response.status, response.getheader('Location', '')
+        finally:
+            response.close()
+    except (HTTPException, OSError):
+        return None, ''
+    finally:
+        connection.close()
+
+
+def local_redirect(location, port, path):
+    try:
+        target = urlsplit(location)
+        return (target.path == path and not (target.query or target.fragment or target.username or target.password)
+                and ((not target.scheme and not target.netloc)
+                     or (target.scheme == 'http' and target.hostname == '127.0.0.1'
+                         and target.port == int(port))))
+    except ValueError:
+        return False
+
+
+def verify_live(engine):
+    data = read_state()
+    require(data['phase'] == 'started', '只允许验收已完成本地启动的目标')
+    check_grant(engine, data['manifest'])
+    require(checksum(AI / '.env') == data['env_after'] and checksum(AI / 'docker-compose.yml') == data['compose_after'],
+            '目标运行配置已偏离迁移回执')
+    document = json.loads(compose(engine, AI / 'docker-compose.yml', AI / '.env', 'config', '--format', 'json'))
+    check_target_network(engine, document['networks'][PROJECT])
+    check_retry_containers(engine, document)
+    containers = no_unexpected_containers(engine, started=True)
+    require({item['Name'].lstrip('/') for item in containers} == set(SERVICES),
+            '运行容器与六个 AI 服务身份不一致')
+    health = {item['Name'].lstrip('/'): item['State'].get('Health', {}).get('Status', 'not_configured')
+              for item in containers}
+    counts = {}
+    for database in LOGICAL_DBS:
+        query = "BEGIN READ ONLY; SET LOCAL statement_timeout='5s'; SELECT count(*) FROM public.users; COMMIT;"
+        result = engine.run('exec', 'ai-db', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-U', 'ai',
+                            '-d', database, '-c', query, timeout=10, check=False)
+        count = result.stdout.strip()
+        require(result.returncode == 0 and re.fullmatch(rb'[0-9]+', count),
+                f'PostgreSQL {database} public.users 只读计数未通过')
+        counts[database] = int(count)
+    redis = engine.run('exec', 'ai-redis', 'redis-cli', '--raw', 'PING', timeout=10, check=False)
+    redis_ok = redis.returncode == 0 and redis.stdout.strip() == b'PONG'
+    http = {}
+    for service, (normal_path, protected_path) in LIVE_PATHS.items():
+        port = PORTS[service]
+        status, location = local_http(port, normal_path)
+        if service == 'kiro-rs' and status in HTTP_REDIRECTS and local_redirect(location, port, '/admin/'):
+            status, _ = local_http(port, '/admin/')
+        denied, location = local_http(port, protected_path)
+        auth_ok = denied in (401, 403)
+        if service == '9router' and denied in HTTP_REDIRECTS:
+            auth_ok = local_redirect(location, port, '/login')
+        http[service] = {'normal_status': status, 'normal_ok': status is not None and 200 <= status < 300,
+                         'unauthenticated_status': denied, 'authentication_rejected': auth_ok}
+    report = {
+        'containers': {name: {'running': True, 'health': health[name]} for name in sorted(health)},
+        'postgres_public_users_count': counts,
+        'redis_ping': 'PONG' if redis_ok else 'failed',
+        'loopback_http': http,
+        'upstream_inference': 'not_checked',
+        'sse': 'not_checked',
+    }
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    require(redis_ok and all(value in ('healthy', 'not_configured') for value in health.values())
+            and all(row['normal_ok'] and row['authentication_rejected'] for row in http.values()),
+            '目标本机验收未全部通过')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('preflight-online', 'diagnose-online-auth', 'prepare', 'start', 'status',
-                                           'check-target-fenced', 'close-target-ingress'))
+                                           'check-target-fenced', 'close-target-ingress', 'verify-live'))
     parser.add_argument('fence', nargs='?', type=Path)
     parser.add_argument('--approval', type=Path)
     args = parser.parse_args()
@@ -691,6 +778,9 @@ def main():
             if args.action == 'check-target-fenced':
                 require(args.fence is not None, '需要目标 Caddy 围栏目录')
                 print('TARGET_AI_FENCED transaction_sha256=' + check_fence(args.fence))
+                return
+            if args.action == 'verify-live':
+                verify_live(TargetEngine(subprocess.DEVNULL))
                 return
             with (BASE / 'target-ai-private.log').open('ab') as log:
                 engine = TargetEngine(log)
