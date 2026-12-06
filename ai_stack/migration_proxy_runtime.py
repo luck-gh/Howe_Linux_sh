@@ -138,6 +138,8 @@ def baseline():
     regular(SYSTEMD / 'sing-box.service')
     actual = systemctl('show', 'sing-box.service', '--property=ExecStart', '--value')
     require('argv[]=/usr/local/bin/sing-box run -c /etc/sing-box/config.json ;' in actual, '目标旧 sing-box 启动入口不符')
+    require(systemctl('show', 'sing-box.service', '--property=User', '--value') in ('', 'root'),
+            '目标 sing-box 用户与原受管服务不同')
     for name in (*NATIVE, METER):
         require(unit(name)['LoadState'] == 'not-found' and not (SYSTEMD / name).is_symlink()
                 and not (SYSTEMD / name).exists(), '目标已有同名订阅、计量或辅助单元')
@@ -258,10 +260,13 @@ def prepare(candidate, package, meter_stage, source):
         subscriptions = staging / 'subscriptions'
         tree_hash(root / 'opt/ai-stack/clash')
         shutil.copytree(root / 'opt/ai-stack/clash', subscriptions)
+        subscriptions.chmod(0o700)
         receipt, ledger, sidecar, rules = checked_meter_stage(meter_stage, source, subscriptions, local)
         (staging / 'meter.json').write_bytes(receipt)
         (subscriptions / 'subs.yaml').write_bytes(ledger)
         (subscriptions / '.nft_state.yaml').write_bytes(sidecar)
+        for name in ('subs.yaml', '.nft_state.yaml'):
+            (subscriptions / name).chmod(0o600)
         for script in ('clash_subs.py', 'clash_subs_stats.py', 'clash_subs_serve.py'):
             shutil.copyfile(REPO / 'doc' / script, subscriptions / script)
             (subscriptions / script).chmod(0o700)
@@ -450,8 +455,7 @@ def apply(package, manifest, digest, approval_path):
         save(package, current, 'applying')
         copy.rename(SUBS)
         durable.sync_directory(SUBS.parent)
-    owner = manifest['baseline']['singbox_owner']
-    durable.atomic_write(SINGBOX, (package / 'singbox.json').read_bytes(), manifest['baseline']['singbox_mode'], tuple(owner))
+    durable.atomic_write(SINGBOX, (package / 'singbox.json').read_bytes(), 0o600, (0, 0))
     for name in NATIVE:
         owned_file(SYSTEMD / name, (package / name).read_bytes(), 0o644)
     DROP_IN.parent.mkdir(mode=0o755, exist_ok=True)
@@ -542,9 +546,27 @@ def operation_lock():
         yield
 
 
+def seal_local_access(package, digest):
+    current = state(package)
+    require(current['transaction'] == digest and current['phase'] in ('active', 'accepted')
+            and not SUBS.is_symlink() and SUBS.stat().st_ino == current['new_inode']
+            and SUBS.stat().st_uid == 0, '目标代理运行目录未匹配本次事务')
+    for name in ('sing-box.service', NATIVE[0], NATIVE[1], METER):
+        require(systemctl('show', name, '--property=User', '--value') in ('', 'root'),
+                '目标服务用户无法读取私有账本和配置')
+    active(package)
+    SUBS.chmod(0o700)
+    for path in (SINGBOX, SUBS / 'subs.yaml', SUBS / '.nft_state.yaml'):
+        regular(path)
+        path.chmod(0o600)
+    active(package)
+    print('TARGET_PROXY_FILES_PRIVATE')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('prepare', 'check', 'apply', 'status', 'restore', 'restore-auto', 'accept', 'boot-meter'))
+    parser.add_argument('action', choices=('prepare', 'check', 'apply', 'status', 'restore', 'restore-auto', 'accept',
+                                          'boot-meter', 'seal-local-access'))
     parser.add_argument('package', type=Path)
     parser.add_argument('--candidate', type=Path, default=BASE / 'proxy-local')
     parser.add_argument('--meter-stage', type=Path)
@@ -584,6 +606,8 @@ def main():
             elif args.action in ('restore', 'restore-auto'):
                 restore(args.package, manifest, digest, args.action == 'restore-auto')
                 print('TARGET_PROXY_RUNTIME_RESTORE_HANDLED')
+            elif args.action == 'seal-local-access':
+                seal_local_access(args.package, digest)
             else:
                 require(args.approval is not None, '结束保护缺少客户端验收')
                 private(args.approval)
