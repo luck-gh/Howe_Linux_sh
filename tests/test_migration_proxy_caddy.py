@@ -87,16 +87,20 @@ class ProxyCaddyTests(unittest.TestCase):
         observed = (Path("/example"), {}, {}, {}, "before", "before", "fixture-etag")
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            proof = {"rollback_epoch": int(datetime.now(timezone.utc).timestamp()) + 120}
+            proof = {"rollback_epoch": int(datetime.now(timezone.utc).timestamp()) + 120,
+                     "runtime_package": str(directory.parent / "runtime")}
+            after = (*observed[:4], "after", "after", "new-etag")
             with patch.object(proxy, "check_runtime", return_value="a" * 64), \
                     patch.object(proxy, "private_bytes", return_value=json.dumps(
                         {"transaction_sha256": DIGEST, "verified": True}).encode()), \
-                    patch.object(proxy, "cache_check"), patch.object(proxy, "current", return_value=observed), \
+                    patch.object(proxy, "cache_check"), patch.object(proxy, "current", side_effect=[observed, observed, after]), \
                     patch.object(proxy, "arm", side_effect=lambda *args: events.append("timer")), \
                     patch.object(proxy.caddy, "change", side_effect=lambda *args: events.append(args[-2:])), \
-                    patch.object(proxy.caddy, "state_write"):
+                    patch.object(proxy.caddy, "state_write", side_effect=lambda *args: events.append(args[-1])), \
+                    patch.object(proxy.caddy, "cmd", side_effect=lambda *args, **kwargs:
+                                      events.append(args[3]) or "TARGET_PROXY_CUTOVER_READY"):
                 proxy.apply(directory, {}, DIGEST, {}, proof)
-        self.assertEqual(events, ["timer", ("fixture-etag", "after")])
+        self.assertEqual(events, ["timer", "applying", ("fixture-etag", "after"), "applied", "mark-cutover-ready"])
 
     def test_restore_refuses_unknown_current_config_instead_of_replacing(self):
         state = {"phase": "applied", "transaction_sha256": DIGEST}
@@ -106,3 +110,49 @@ class ProxyCaddyTests(unittest.TestCase):
             with self.assertRaisesRegex(proxy.caddy.FenceError, "external"):
                 proxy.restore(Path("fixture"), {}, DIGEST, {})
         change.assert_not_called()
+
+    def test_expiry_preserves_both_routes_after_handoff_but_manual_restore_is_available(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            runtime = root / "runtime"
+            runtime.mkdir(mode=0o700)
+            web = root / "routes"
+            web.mkdir()
+            web_state = {"phase": "applied", "runtime_package": str(runtime), "runtime_transaction_sha256": "runtime-digest",
+                         "transaction_sha256": DIGEST}
+            runtime_state = {"phase": "active", "transaction": "runtime-digest", "caddy_package": str(web),
+                             "caddy_transaction": DIGEST, "cutover_ready": True}
+            def read(path, limit):
+                return json.dumps(runtime_state if path.parent == runtime else web_state).encode()
+            with patch.object(proxy.caddy, "BASE", root), patch.object(proxy.caddy, "private_directory"), \
+                    patch.object(proxy, "private_bytes", side_effect=read), patch.object(proxy, "current", return_value=()), \
+                    patch.object(proxy.caddy, "change") as change, patch.object(proxy.caddy, "state_write") as save:
+                proxy.restore(web, {}, DIGEST, {}, automatic=True)
+                change.assert_not_called()
+                save.assert_not_called()
+                proxy.restore(web, {}, DIGEST, {})
+                change.assert_called_once_with("before")
+                save.assert_called_once_with(web, web_state, "restored")
+
+                change.reset_mock()
+                runtime_state["cutover_ready"] = False
+                proxy.restore(web, {}, DIGEST, {}, automatic=True)
+                change.assert_called_once_with("before")
+
+    def test_client_can_accept_after_timer_deadline_once_cutover_was_ready(self):
+        package = Path("fixture")
+        state = {"phase": "applied", "transaction_sha256": DIGEST, "runtime_transaction_sha256": "runtime",
+                 "rollback_epoch": 1, "unit": "fixture-recovery"}
+        proof = {"transaction_sha256": DIGEST, "runtime_transaction_sha256": "runtime",
+                 "mainland_anytls_verified": True, "original_subscription_verified": True,
+                 "billing_headers_verified": True, "cloudflare_dns_verified": True,
+                 "existing_ai_routes_verified": True}
+        def read(path, limit):
+            return json.dumps(state if path.name == "state.json" else proof).encode()
+        with patch.object(proxy, "private_bytes", side_effect=read), \
+                patch.object(proxy, "cutover_ready", return_value=True), \
+                patch.object(proxy, "current", return_value=(None, None, None, None, "after", "after")), \
+                patch.object(proxy.caddy, "state_write") as save, patch.object(proxy.caddy, "cmd") as command:
+            proxy.accept(package, {}, DIGEST, {}, Path("approval.json"))
+        save.assert_called_once_with(package, state, "accepted")
+        command.assert_called_once_with("/usr/bin/systemctl", "disable", "--now", "fixture-recovery.timer")

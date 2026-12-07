@@ -29,6 +29,7 @@ case "$action" in
             restore || echo 'CLASH_MANUAL_RECOVERY_REQUIRED' >&2
             exit 1
         fi
+        # Caddy apply 已核对并写入两项事务的交接状态，此后才可以切换 DNS。
         echo 'CLASH_TARGET_READY_FOR_EXTERNAL_VERIFICATION'
         ;;
     restore) restore ;;

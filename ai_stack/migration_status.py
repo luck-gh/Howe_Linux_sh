@@ -75,6 +75,7 @@ def verify_clash(stack):
     if web_state.get('transaction_sha256') != digest or current(record, payloads)[4:6] != ('after', 'after'):
         raise ValueError('Clash 公网入口与签封方案不同')
     protection = []
+    ready = state.get('cutover_ready') is True
     for label, item in (('节点和计量', state), ('订阅 HTTPS', web_state)):
         timer = item['unit'] + '.timer'
         status, deadline = unit_state(timer)
@@ -82,7 +83,8 @@ def verify_clash(stack):
         if status != ('inactive' if accepted else 'active'):
             raise ValueError(f'{label}回退计时器与事务状态不一致')
         protection.append({'scope': label, 'awaiting_client_acceptance': not accepted,
-                           'rollback_timer': status, 'rollback_deadline': deadline})
+                           'rollback_timer': status, 'rollback_deadline': deadline,
+                           'preserve_live_on_expiry': ready})
     return protection
 
 
@@ -123,8 +125,12 @@ def main():
             if result.get('verification_entry'):
                 print(f"  {result['verification_entry']}")
             for item in result.get('protection', []):
-                detail = ('等待客户端验收，自动回退至 ' + item['rollback_deadline']
-                          if item['awaiting_client_acceptance'] else '外部验收已确认')
+                if not item['awaiting_client_acceptance']:
+                    detail = '外部验收已确认'
+                elif item['preserve_live_on_expiry']:
+                    detail = '等待客户端验收，到期保留正式服务'
+                else:
+                    detail = '等待客户端验收，自动回退至 ' + item['rollback_deadline']
                 print(f"  {item['scope']}  {detail}")
             if result.get('external_mapping'):
                 print(f"  实际映射  {result['external_mapping']}")

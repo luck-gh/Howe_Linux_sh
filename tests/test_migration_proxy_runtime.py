@@ -83,6 +83,7 @@ class ProxyRuntimeTest(unittest.TestCase):
                      'new_inode': base.stat().st_ino}
             with patch.object(runtime, 'package_manifest'), patch.object(runtime, 'state', return_value=state), \
                     patch.object(runtime, 'SUBS', base), patch.object(runtime.meter, 'LOCK', package / 'stats.lock'), \
+                    patch.object(runtime, 'package_ports', return_value=runtime.PORTS), \
                     patch.object(runtime.meter, 'stats_lock', return_value=nullcontext()), \
                     patch.object(runtime, 'nft_table', side_effect=[None, b'new table']), \
                     patch.object(runtime, 'meter_ports', return_value=runtime.PORTS), \
@@ -111,6 +112,54 @@ class ProxyRuntimeTest(unittest.TestCase):
             runtime.restore(Path('fixture'), {}, 'fixture', automatic=True)
         command.assert_not_called()
         systemctl.assert_not_called()
+
+    def test_successful_handoff_keeps_runtime_at_deadline_without_accepting_client(self):
+        state = {'phase': 'active', 'transaction': 'fixture', 'cutover_ready': True}
+        with patch.object(runtime, 'state', return_value=state), \
+                patch.object(runtime, 'sha256') as digest, patch.object(runtime, 'save') as save:
+            runtime.restore(Path('fixture'), {}, 'fixture', automatic=True)
+        digest.assert_not_called()
+        save.assert_not_called()
+
+    def test_unfinished_automatic_recovery_still_restores_original_baseline(self):
+        manifest = {'baseline': {'singbox_unit': 'original', 'singbox': 'original'}}
+        initial = {'phase': 'arming', 'transaction': 'fixture'}
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            for name in runtime.NATIVE:
+                (package / name).write_bytes(b'fixture')
+            with patch.object(runtime, 'state', return_value=initial), \
+                    patch.object(runtime, 'SYSTEMD', package / 'units'), \
+                    patch.object(runtime, 'meter_files', return_value={}), \
+                    patch.object(runtime, 'sha256', return_value='original'), \
+                    patch.object(runtime, 'baseline', return_value=manifest['baseline']), \
+                    patch.object(runtime, 'save') as save:
+                runtime.restore(package, manifest, 'fixture', automatic=True)
+            save.assert_called_once_with(package, initial, 'restored')
+
+    def test_handoff_verifies_matching_https_and_live_nodes_before_marking_ready(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package, web = root / 'runtime', root / 'routes'
+            web.mkdir()
+            expiry = int(time.time()) + 300
+            running = {'phase': 'active', 'transaction': 'runtime-digest', 'meter_verified': True,
+                       'caddy_package': str(web), 'caddy_transaction': 'web-digest', 'rollback_epoch': expiry}
+            state = {'phase': 'applying', 'runtime_package': str(package), 'transaction_sha256': 'web-digest',
+                     'runtime_transaction_sha256': 'runtime-digest', 'rollback_epoch': expiry}
+            receipt = web / 'state.json'
+            receipt.write_text(json.dumps(state))
+            with patch.object(runtime, 'state', return_value=running), patch.object(runtime, 'private'), \
+                    patch.object(runtime, 'active') as active, patch.object(runtime, 'save') as save:
+                with self.assertRaisesRegex(runtime.RuntimeErrorSafe, '尚未加载'):
+                    runtime.mark_cutover_ready(package, 'runtime-digest', web, 'web-digest')
+                active.assert_not_called()
+                save.assert_not_called()
+                state['phase'] = 'applied'
+                receipt.write_text(json.dumps(state))
+                runtime.mark_cutover_ready(package, 'runtime-digest', web, 'web-digest')
+                active.assert_called_once_with(package)
+                save.assert_called_once_with(package, {**running, 'cutover_ready': True}, 'active')
 
 
 if __name__ == '__main__':

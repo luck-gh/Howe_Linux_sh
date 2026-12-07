@@ -153,6 +153,20 @@ def protected_cache(cache, account, bundles):
             require_same_cache(destination, host, files)
 
 
+def existing_cache_bundles(cache, account, issuers):
+    bundles = {}
+    for host, issuer in issuers.items():
+        caddy.require(bool(HOST.fullmatch(host)) and issuer in ACME, "已核对的证书域名或签发方异常")
+        directory = cache / issuer / host
+        caddy.require(directory.resolve(strict=True) == directory and directory.is_dir(),
+                      "目标单域证书不是标准缓存目录")
+        files = {ext: caddy.bounded_read(directory / f"{host}.{ext}") for ext in EXTENSIONS}
+        protected_cache(cache, account, {host: (issuer, files)})
+        verify_bundle(host, issuer, files)
+        bundles[host] = (issuer, files)
+    return bundles
+
+
 def split_merged_policies(before, comparison, bundles):
     """Caddy 可把相同 issuer 的精确 subjects 合并。仅在比较副本中拆分已证明的新增项。"""
     old = before["apps"].get("tls", {}).get("automation", {}).get("policies", [])
@@ -174,8 +188,13 @@ def split_merged_policies(before, comparison, bundles):
         updated["policies"] = split
 
 
-def documents(archive, scratch):
-    source, roles, archive_sha, _, bundles = certificate_evidence(archive)
+def documents(archive, scratch, destination_bundles=None):
+    if destination_bundles is None:
+        source, roles, archive_sha, _, bundles = certificate_evidence(archive)
+    else:
+        source, original, sing_box, archive_sha = ledgerless_source(archive)
+        roles = source_roles(source, original, sing_box)
+        bundles = destination_bundles
     caddy.require(set(bundles) == set(roles.values()), "原节点或订阅证书不可提前复用；请运行 check-certs")
     boot = caddy.boot_state()
     entity = Path(boot["entity"])
@@ -230,12 +249,12 @@ def json_digest(value):
     return caddy.sha(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
 
 
-def preview(archive, directory):
+def preview(archive, directory, destination_bundles=None):
     caddy.private_directory(directory.parent)
     caddy.require(not directory.exists() and not directory.is_symlink(), "代理事务目录已存在")
     with tempfile.TemporaryDirectory(prefix=".proxy-caddy-", dir=directory.parent) as temporary:
         scratch = Path(temporary)
-        data = documents(archive, scratch)
+        data = documents(archive, scratch, destination_bundles)
         record = {"format": 1, "kind": "target-proxy-caddy", "archive": str(archive), **digest_documents(data)}
         _, before_file, before, _, after_file, after, *_ = data
         bundles, roles = data[8:10]
@@ -382,10 +401,26 @@ def arm(directory, unit, end):
     caddy.sync_directory(caddy.SYSTEMD_PATH)
 
 
+def cutover_ready(directory, transaction, state):
+    # 两只计时器读取同一个原子写入的运行状态，不分别推测 DNS 或公网健康。
+    runtime = Path(state["runtime_package"])
+    caddy.require(runtime.parent == caddy.BASE and runtime.resolve(strict=True) == runtime,
+                  "订阅回退对应的运行事务路径异常")
+    caddy.private_directory(runtime)
+    paired = json.loads(private_bytes(runtime / "state.json", 8192))
+    caddy.require(paired["transaction"] == state["runtime_transaction_sha256"]
+                  and paired["caddy_package"] == str(directory) and paired["caddy_transaction"] == transaction,
+                  "两项保护没有绑定同一发布")
+    return paired["phase"] in ("active", "accepted") and paired.get("cutover_ready") is True
+
+
 def restore(directory, record, transaction, payloads, automatic=False):
     state = json.loads(private_bytes(directory / "state.json", 8192))
     caddy.require(state["transaction_sha256"] == transaction, "代理 Caddy 恢复状态与事务摘要不符")
     if automatic and state["phase"] in ("accepted", "restored"):
+        return
+    if automatic and state["phase"] == "applied" and cutover_ready(directory, transaction, state):
+        print("PROXY_CADDY_RETAINED_AWAITING_CLIENT_ACCEPTANCE")
         return
     caddy.require(state["phase"] in ("arming", "applying", "applied", "accepted", "restored"),
                   "没有可恢复的代理 Caddy 状态")
@@ -402,13 +437,15 @@ def apply(directory, record, transaction, payloads, proof):
     state_path = directory / "state.json"
     caddy.require(not state_path.exists() and not state_path.is_symlink(), "代理 Caddy 事务已运行")
     runtime = check_runtime(proof)
+    runtime_package = Path(proof["runtime_package"])
     receipt = json.loads(private_bytes(directory / "cache-ready.json", 1024))
     caddy.require(receipt == {"transaction_sha256": transaction, "verified": True}, "代理证书准备回执不匹配")
     cache_check(directory, record, transaction, payloads)
     before = current(record, payloads)
     unit = "howe-proxy-caddy-recovery-" + transaction[:16]
     state = {"phase": "arming", "unit": unit, "rollback_epoch": end,
-             "runtime_transaction_sha256": runtime, "transaction_sha256": transaction}
+             "runtime_package": str(runtime_package), "runtime_transaction_sha256": runtime,
+             "transaction_sha256": transaction}
     durable_publish(state_path, (json.dumps(state) + "\n").encode())
     arm(directory, unit, end)
     try:
@@ -416,10 +453,15 @@ def apply(directory, record, transaction, payloads, proof):
                       "加载前目标共享 Caddy 或恢复期限发生变化")
         caddy.state_write(directory, state, "applying")
         caddy.change(*before, "after")
+        caddy.require(current(record, payloads)[4:6] == ("after", "after"), "正式订阅路由加载后核验失败")
+        caddy.state_write(directory, state, "applied")
+        result = caddy.cmd("/usr/bin/python3", "-B", str(runtime_package / "tools/migration_proxy_runtime.py"),
+                           "mark-cutover-ready", str(runtime_package), "--caddy-package", str(directory),
+                           "--caddy-sha256", transaction, timeout=40)
+        caddy.require(result == "TARGET_PROXY_CUTOVER_READY", "正式线路交接状态未封存")
     except (OSError, ValueError, subprocess.SubprocessError, caddy.FenceError):
         restore(directory, record, transaction, payloads)
         raise
-    caddy.state_write(directory, state, "applied")
     print("PROXY_CADDY_APPLIED_AWAITING_DNS_AND_CLIENT_ACCEPTANCE")
 
 
@@ -432,7 +474,7 @@ def accept(directory, record, transaction, payloads, approval_file):
                       "mainland_anytls_verified", "original_subscription_verified", "billing_headers_verified",
                       "cloudflare_dns_verified", "existing_ai_routes_verified")) and
                   (state["phase"] == "accepted" or (state["phase"] == "applied" and
-                   datetime.now(timezone.utc).timestamp() < state["rollback_epoch"])) and
+                   cutover_ready(directory, transaction, state))) and
                   current(record, payloads)[4:6] == ("after", "after"),
                   "代理公网、订阅、用量或现有 AI 验收尚未完整")
     caddy.state_write(directory, state, "accepted")

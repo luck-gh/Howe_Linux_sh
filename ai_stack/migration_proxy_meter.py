@@ -329,7 +329,8 @@ def check_table(items, names, disabled):
 
 def target_check(stage):
     receipt = json.loads(private_bytes(stage / "meter.json", 16384, private=True))
-    require(receipt["format"] == 1 and receipt["kind"] == "target-meter-provisional-zero"
+    require(receipt["format"] == 1 and receipt["kind"] in
+            {"target-meter-provisional-zero", "target-meter-recovered-zero"}
             and receipt["target_machine"] == machine() and receipt["final_clash_metering"] is False,
             "临时计量回执不属于本机或格式未知")
     with stats_lock():
@@ -340,7 +341,10 @@ def target_check(stage):
             require(digest(private_bytes(LIVE / name, LIMIT)) == receipt[field], "目标账本或起始旁账未匹配候选")
         snap = json.loads(command("nft", "-j", "list", "table", "inet", "clash_subs"))
         check_table(snap["nftables"], receipt["counter_names"], receipt["disabled_ports"])
-    print("PROXY_METER_INITIAL_ZERO_VERIFIED_SOURCE_TAIL_UNKNOWN")
+    if receipt["kind"] == "target-meter-recovered-zero":
+        print("PROXY_METER_INITIAL_ZERO_VERIFIED_RETAINED_LEDGER")
+    else:
+        print("PROXY_METER_INITIAL_ZERO_VERIFIED_SOURCE_TAIL_UNKNOWN")
 
 
 def main():

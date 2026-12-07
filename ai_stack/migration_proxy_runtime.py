@@ -78,11 +78,18 @@ def nft_table():
     return None
 
 
-def meter_ports(raw):
+def package_ports(package):
+    config = json.loads((package / 'singbox.json').read_bytes())
+    ports = {entry['listen_port'] for entry in config['inbounds'] if entry['type'] == 'anytls'}
+    require(bool(ports) and ports <= PORTS, '代理包的监听端口超出受管范围')
+    return ports
+
+
+def meter_ports(raw, ports=PORTS):
     objects = json.loads(raw)['nftables']
     names = {item['counter']['name'] for item in objects if 'counter' in item}
-    expected = {f'c-{direction}-{port}' for port in PORTS for direction in ('in', 'out')}
-    return PORTS if names == expected else set()
+    expected = {f'c-{direction}-{port}' for port in ports for direction in ('in', 'out')}
+    return ports if names == expected else set()
 
 
 def listeners(expected, *, base):
@@ -361,6 +368,7 @@ def boot_meter(package):
     current = state(package)
     require(current['phase'] in ('applying', 'active', 'accepted') and current['meter_introduced'], '计量服务的事务状态无效')
     initialize = not current['meter_verified']
+    ports = package_ports(package)
     fd = os.open(meter.LOCK, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     os.close(fd)
     table = nft_table()
@@ -374,11 +382,11 @@ def boot_meter(package):
                 rules = generator('nft-config', base=SUBS)
                 initial = package / 'subscriptions' / '.nft_state.yaml'
                 _, rows = meter.records((SUBS / 'subs.yaml').read_bytes())
-                require({row['port'] for row in rows.values()} == PORTS, '重启时当前记账端口与事务范围不同')
+                require({row['port'] for row in rows.values()} == ports, '重启时当前记账端口与事务范围不同')
                 durable.atomic_write(SUBS / '.nft_state.yaml', initial.read_bytes())
             command('nft', '-f', '-', stdin=rules)
         table = nft_table()
-    require(table is not None and meter_ports(table) == PORTS, '专用计量表端口不符')
+    require(table is not None and meter_ports(table, ports) == ports, '专用计量表端口不符')
     if initialize:
         meter.target_check(package)
 
@@ -398,9 +406,10 @@ def active(package):
     serve = unit(NATIVE[0])
     require(sing['ActiveState'] == serve['ActiveState'] == 'active' and unit(NATIVE[2])['ActiveState'] == 'active'
             and unit(METER)['ActiveState'] == 'active', '目标代理、订阅或计量服务未就绪')
-    listeners({**dict.fromkeys(PORTS, sing['MainPID']), 13888: serve['MainPID']}, base=False)
+    ports = package_ports(package)
+    listeners({**dict.fromkeys(ports, sing['MainPID']), 13888: serve['MainPID']}, base=False)
     table = nft_table()
-    require(table is not None and meter_ports(table) == PORTS, '专用计量未就绪')
+    require(table is not None and meter_ports(table, ports) == ports, '专用计量未就绪')
     subscription_responds()
 
 
@@ -410,6 +419,10 @@ def cert_cache(package, manifest, approval):
     require(tx.parent == BASE and re.fullmatch(r'[a-f0-9]{64}', expected), '候选证书事务未明确绑定')
     observed = command('/usr/bin/python3', '-B', str(REPO / 'migration_proxy_caddy.py'), 'check-cache', str(tx)).decode().strip()
     require(observed == f'PROXY_CADDY_CACHE_VERIFIED transaction_sha256={expected}', '目标标准 TLS 缓存尚未验收')
+    verify_runtime_certificate(package, manifest)
+
+
+def verify_runtime_certificate(package, manifest):
     require(manifest['tls_files'] and all(sha256(Path(path)) == digest for path, digest in manifest['tls_files'].items()),
             '运行时 TLS 缓存与已验证源证书字节不同')
     for inbound in json.loads((package / 'singbox.json').read_bytes())['inbounds']:
@@ -434,8 +447,16 @@ def apply(package, manifest, digest, approval_path):
     require(not (package / 'state.json').exists() and baseline() == manifest['baseline'], '目标激活前的原状态发生变化')
     meter_fresh(json.loads((package / 'meter.json').read_bytes()))
     cert_cache(package, manifest, approval)
+    activate(package, digest, expiry, Path(approval['caddy_transaction']), approval['caddy_transaction_sha256'])
+
+
+def activate(package, digest, expiry, caddy_package, caddy_digest):
+    require(caddy_package.parent == BASE and re.fullmatch(r'[A-Za-z0-9._-]+', caddy_package.name)
+            and re.fullmatch(r'[a-f0-9]{64}', caddy_digest), '回退保护需要绑定同一次 HTTPS 事务')
     serial = digest[:16]
     current = {'phase': 'arming', 'unit': 'howe-clash-runtime-revert-' + serial, 'transaction': digest,
+               'caddy_package': str(caddy_package), 'caddy_transaction': caddy_digest,
+               'rollback_epoch': int(expiry.timestamp()),
                'previous': str(SUBS.parent / ('.howe-clash-original-' + serial)), 'meter_introduced': False,
                'meter_verified': False,
                'new_inode': None, 'retained': str(SUBS.parent / ('.howe-clash-retained-' + serial))}
@@ -465,6 +486,8 @@ def apply(package, manifest, digest, approval_path):
     current['meter_introduced'] = True
     save(package, current, 'applying')
     systemctl('daemon-reload')
+    if unit(NATIVE[1])['ActiveState'] == 'failed':
+        systemctl('reset-failed', NATIVE[1])
     systemctl('start', METER)
     current['meter_verified'] = True
     save(package, current, 'applying')
@@ -482,10 +505,33 @@ def apply(package, manifest, digest, approval_path):
     save(package, current, 'active')
 
 
+def mark_cutover_ready(package, digest, caddy_package, caddy_digest):
+    """仅在节点、计量和订阅路由全部就绪后封存交给外部切换的状态。"""
+    current = state(package)
+    require(current['phase'] == 'active' and current['transaction'] == digest and current['meter_verified']
+            and current['caddy_package'] == str(caddy_package) and current['caddy_transaction'] == caddy_digest,
+            '目标运行事务与本次 HTTPS 发布未匹配')
+    private(caddy_package, directory=True)
+    receipt = caddy_package / 'state.json'
+    private(receipt)
+    web = json.loads(receipt.read_bytes())
+    require(web['phase'] == 'applied' and web['runtime_package'] == str(package)
+            and web['runtime_transaction_sha256'] == digest and web['transaction_sha256'] == caddy_digest,
+            '正式订阅路由尚未加载或两项事务不同')
+    active(package)
+    require(time.time() < min(current['rollback_epoch'], web['rollback_epoch']),
+            '两项本机检查完成时保护窗口已经到期')
+    current['cutover_ready'] = True
+    save(package, current, 'active')
+
+
 def restore(package, manifest, digest, automatic=False):
     current = state(package)
     require(current['transaction'] == digest, '运行回退事务身份变化')
     if current['phase'] == 'restored' or automatic and current['phase'] == 'accepted':
+        return
+    if automatic and current['phase'] == 'active' and current.get('cutover_ready') is True:
+        print('TARGET_PROXY_RETAINED_AWAITING_CLIENT_ACCEPTANCE')
         return
     require(current['phase'] in ('arming', 'applying', 'active', 'accepted', 'restoring'), '运行回退状态异常')
     require(sha256(SYSTEMD / 'sing-box.service') == manifest['baseline']['singbox_unit']
@@ -509,17 +555,18 @@ def restore(package, manifest, digest, automatic=False):
     if (SYSTEMD / METER).exists():
         systemctl('stop', METER)
     table = nft_table()
+    ports = package_ports(package)
     previous, retained = Path(current['previous']), Path(current['retained'])
     if SUBS.exists() and current['new_inode'] == SUBS.stat().st_ino:
         require(not retained.exists() and not retained.is_symlink(), '已存在同名计量保留目录')
         if table is not None:
-            require(current['meter_introduced'] and meter_ports(table) == PORTS, '目标新计量表身份不能确认')
+            require(current['meter_introduced'] and meter_ports(table, ports) == ports, '目标新计量表身份不能确认')
             command('/usr/bin/python3', '-B', str(SUBS / 'clash_subs.py'), '--base', str(SUBS),
                     'usage-from-nft', '--json', '-', stdin=table)
         SUBS.rename(retained)
         durable.sync_directory(SUBS.parent)
     if table is not None:
-        require(current['meter_introduced'] and meter_ports(table) == PORTS, '拒绝清除不属于本次的计量表')
+        require(current['meter_introduced'] and meter_ports(table, ports) == ports, '拒绝清除不属于本次的计量表')
         command('nft', 'delete', 'table', 'inet', 'clash_subs')
     if previous.exists():
         require(not SUBS.exists() and tree_hash(previous) == manifest['baseline']['subscriptions'], '原目标订阅快照校验失败')
@@ -566,12 +613,14 @@ def seal_local_access(package, digest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('prepare', 'check', 'apply', 'status', 'restore', 'restore-auto', 'accept',
-                                          'boot-meter', 'seal-local-access'))
+                                          'boot-meter', 'seal-local-access', 'mark-cutover-ready'))
     parser.add_argument('package', type=Path)
     parser.add_argument('--candidate', type=Path, default=BASE / 'proxy-local')
     parser.add_argument('--meter-stage', type=Path)
     parser.add_argument('--source-sha256')
     parser.add_argument('--approval', type=Path)
+    parser.add_argument('--caddy-package', type=Path)
+    parser.add_argument('--caddy-sha256')
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -608,12 +657,19 @@ def main():
                 print('TARGET_PROXY_RUNTIME_RESTORE_HANDLED')
             elif args.action == 'seal-local-access':
                 seal_local_access(args.package, digest)
+            elif args.action == 'mark-cutover-ready':
+                require(args.caddy_package is not None and args.caddy_sha256 is not None, '缺少订阅 HTTPS 事务')
+                mark_cutover_ready(args.package, digest, args.caddy_package, args.caddy_sha256)
+                print('TARGET_PROXY_CUTOVER_READY')
             else:
                 require(args.approval is not None, '结束保护缺少客户端验收')
                 private(args.approval)
                 confirmation = json.loads(args.approval.read_bytes())
                 current = state(args.package)
-                require(current['phase'] == 'active' and confirmation['transaction_sha256'] == digest
+                require(current['transaction'] == digest
+                        and (current['phase'] == 'accepted' or
+                             current['phase'] == 'active' and current.get('cutover_ready') is True)
+                        and confirmation['transaction_sha256'] == digest
                         and confirmation['actual_client_subscription_and_proxy_verified'] is True, '实际客户端尚未验收本次订阅及线路')
                 active(args.package)
                 save(args.package, current, 'accepted')
