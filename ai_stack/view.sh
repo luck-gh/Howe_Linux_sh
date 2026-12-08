@@ -144,20 +144,7 @@ show_config() {
 
     # 运行状态
     echo -e "  ${W}运行状态${N}"
-    for _entry in "${SVC_REGISTRY_STACK[@]}"; do
-      IFS='|' read -r _key _name _type _target <<< "$_entry"
-      local _var="SVC_${_key}_INSTALLED"
-      local _status="${DIM}未安装${N}"
-      if [[ "${!_var}" == "true" ]]; then
-        if svc_running "$_type" "$_target"; then
-          _status="${G}运行中${N}"
-        else
-          local _rc=$?
-          if (( _rc == 1 )); then _status="${Y}已停止${N}"; else _status="${Y}未知${N}"; fi
-        fi
-      fi
-      printf "    %-15s %b\n" "$_name" "$_status"
-    done
+    show_service_status
     echo ""
 
     # 访问地址
@@ -246,6 +233,8 @@ show_config() {
       _menu_labels+=("查看 PostgreSQL / Redis 连接配置")
       _menu_actions+=("dbconn")
     fi
+    _menu_labels+=("服务管理（启动 / 停止 / 重启 / 操作记录）")
+    _menu_actions+=("services")
     local _m_cnt=${#_menu_labels[@]}
 
     for (( i=0; i<_m_cnt; i++ )); do
@@ -279,6 +268,8 @@ show_config() {
           show_db_connection
           echo ""
           read -erp "  按回车继续..." _ ;;
+        services)
+          manage_services ;;
       esac
     fi
   done
@@ -287,122 +278,160 @@ show_config() {
 # ═══════════════════════════════════════════════════════════════════
 # 服务管理（启动 / 停止 / 重启）
 # ═══════════════════════════════════════════════════════════════════
-manage_services() {
+_service_snapshot() {
+  howe_query "服务状态" 32 python3 -B "$_AI_STACK_DIR/service_control.py" --base "$BASE_DIR" snapshot "$@"
+}
+
+_service_format() {
+  local _source=$1 _actual=$2 _desired=$3 _result=$4 _prefix _label _color=$DIM
+  case "$_source" in
+    installed)   _prefix="已部署" ;;
+    downloaded)  _prefix="已下载" ;;
+    not-downloaded) _prefix="镜像未下载" ;;
+    absent)      _prefix="未配置/安装" ;;
+    *)           _prefix="安装状态未知" ;;
+  esac
+  case "$_actual" in
+    running) _label="运行中"; _color=$G ;;
+    stopped) _label="已停止" ;;
+    failed) _label="运行失败"; _color=$Y ;;
+    missing) _label="尚未启动" ;;
+    changing) _label="状态转换中"; _color=$Y ;;
+    paused) _label="已暂停"; _color=$Y ;;
+    partial) _label="部分容器运行中"; _color=$Y ;;
+    unavailable) _label="服务定义不可用"; _color=$Y ;;
+    *) _label="运行状态未知"; _color=$Y ;;
+  esac
+  if [[ "$_result" == pending ]]; then
+    _label="$_label（上次操作待核对）"
+  elif [[ "$_desired" == running && "$_actual" =~ ^(stopped|failed|missing|partial)$ ]]; then
+    _label="异常停止"
+    _color="$W$R"
+  elif [[ "$_desired" == stopped && "$_actual" =~ ^(stopped|failed|missing)$ ]]; then
+    _label="手动停止"
+  elif [[ "$_desired" == stopped && "$_actual" == running ]]; then
+    _label="运行中（与手动停止记录不一致）"
+    _color=$Y
+  fi
+  printf '%b' "$_prefix · $_color$_label$N"
+}
+
+_service_status_page() {
+  local _summary=$1 _snapshot _entry _key _name _rest _source _actual _desired _stamp _last _result _actions
+  local _running=0 _ready=0 _unknown=0 _unexpected=0
+  local -a _entries=("${SVC_REGISTRY_STACK[@]}" "FRPS|FRP 服务端|systemd|frps")
+  local -A _names=()
+  _snapshot=$(_service_snapshot "${_entries[@]}") || return 1
+  for _entry in "${_entries[@]}"; do
+    IFS='|' read -r _key _name _rest <<< "$_entry"
+    _names[$_key]=$_name
+  done
+  while IFS='|' read -r _key _source _actual _desired _stamp _last _result _actions; do
+    if [[ "$_summary" == true ]]; then
+      [[ "$_actual" == running ]] && ((_running += 1))
+      [[ "$_source" == installed || "$_source" == downloaded ]] && ((_ready += 1))
+      [[ "$_actual" == unknown || "$_source" == unknown ]] && ((_unknown += 1))
+      [[ "$_desired" == running && "$_result" != pending && "$_actual" =~ ^(stopped|failed|missing|partial)$ ]] && ((_unexpected += 1))
+    else
+      printf '    %-15s %s\n' "${_names[$_key]}" "$(_service_format "$_source" "$_actual" "$_desired" "$_result")"
+    fi
+  done <<< "$_snapshot"
+  if [[ "$_summary" == true ]]; then
+    printf '  运行中 %d / 已准备 %d，状态未知 %d\n' "$_running" "$_ready" "$_unknown"
+    (( _unexpected == 0 )) || printf '  %b异常停止 %d 项，请进入服务管理%b\n' "$W$R" "$_unexpected" "$N"
+  fi
+}
+
+show_service_status() { _service_status_page false; }
+
+_service_action_label() {
+  case "$1" in
+    start) printf '启动' ;;
+    stop) printf '停止' ;;
+    restart) printf '重启' ;;
+  esac
+}
+
+_service_result_label() {
+  case "$1" in
+    done) printf '已核验' ;;
+    failed) printf '失败' ;;
+    pending) printf '待核对' ;;
+  esac
+}
+
+_service_show_history() {
+  local _entry=$1 _records _stamp _action _result _before _after
+  _records=$(python3 -B "$_AI_STACK_DIR/service_control.py" --base "$BASE_DIR" history "$_entry") || return 1
+  if [[ -z "$_records" ]]; then
+    info "尚无通过服务管理执行的操作"
+    return 0
+  fi
+  while IFS='|' read -r _stamp _action _result _before _after; do
+    printf '  %s  %s  %s\n' "$_stamp" "$(_service_action_label "$_action")" "$(_service_result_label "$_result")"
+  done <<< "$_records"
+}
+
+_service_detail() {
+  local _entry=$1 _name=$2 _row _key _source _actual _desired _stamp _last _result _options _action _label
+  local -a _available _choices _labels
   while true; do
-    print_header "服务管理"
-
-    if [[ ! -f "$BASE_DIR/.env" ]]; then
-      warn "未找到配置文件，可能尚未安装"
-      echo ""
-      read -erp "  按回车返回..." _
-      return 0
+    print_header "$_name 服务管理"
+    _row=$(_service_snapshot "$_entry") || return 1
+    IFS='|' read -r _key _source _actual _desired _stamp _last _result _options <<< "$_row"
+    printf '  %s\n' "$(_service_format "$_source" "$_actual" "$_desired" "$_result")"
+    if [[ "$_last" != - ]]; then
+      printf '  上次人工操作 %s  %s  %s\n' "$_stamp" "$(_service_action_label "$_last")" "$(_service_result_label "$_result")"
     fi
-
-    source "$BASE_DIR/.env" 2>/dev/null
-    detect_installed_services || return 1
-
-    # 从注册表构建已安装的服务列表
-    local -a _MSVCS=()
-    for _entry in "${SVC_REGISTRY_STACK[@]}"; do
-      IFS='|' read -r _key _name _type _target <<< "$_entry"
-      local _var="SVC_${_key}_INSTALLED"
-      [[ "${!_var}" == "true" ]] && _MSVCS+=("${_name}|${_type}|${_target}")
-    done
-
-    if [[ ${#_MSVCS[@]} -eq 0 ]]; then
-      warn "未检测到已安装的服务"
-      echo ""
-      read -erp "  按回车返回..." _
-      return 0
-    fi
-
-    # 构建带状态的菜单选项
-    local -a _menu_opts=()
-    local _scnt=${#_MSVCS[@]}
-    for (( i=0; i<_scnt; i++ )); do
-      IFS='|' read -r _name _type _svc <<< "${_MSVCS[$i]}"
-      local _st="${DIM}未知${N}"
-      if svc_running "$_type" "$_svc"; then
-        _st="${G}运行中${N}"
-      else
-        local _rc=$?
-        (( _rc == 1 )) || { warn "运行状态未知, 已阻止服务操作"; return 1; }
-        _st="${Y}已停止${N}"
+    IFS=',' read -ra _available <<< "$_options"
+    _choices=(); _labels=()
+    for _action in "${_available[@]}"; do
+      [[ "$_action" == - ]] && continue
+      _label=$(_service_action_label "$_action")
+      if [[ "$_action" == start && "$_desired" == running && "$_result" != pending && "$_actual" =~ ^(stopped|failed|missing|partial)$ ]]; then
+        printf -v _label '%b' "$W$Y启动（恢复异常停止）$N"
       fi
-      _menu_opts+=("$(printf '%-15s  %b' "$_name" "$_st")")
+      _choices+=("$_action")
+      _labels+=("$_label")
     done
-
-    echo -e "  ${DIM}选择服务后可启动/停止/重启${N}"
-    echo ""
-    echo -e "  ${DIM}────────────────────────────────${N}"
-    for (( i=0; i<_scnt; i++ )); do
-      echo -e "    $((i+1)). ${_menu_opts[$i]}"
-    done
-    echo ""
-    echo -e "  ${DIM}输入编号（1-${_scnt}），或 0 返回${N}"
-    echo ""
-
-    local _input
-    read -erp "  选择：" _input
-
-    [[ "$_input" == "0" ]] || [[ -z "$_input" ]] && break
-
-    if [[ "$_input" =~ ^[0-9]+$ ]] && (( _input >= 1 && _input <= _scnt )); then
-      local _idx=$((_input - 1))
-      IFS='|' read -r _name _type _svc <<< "${_MSVCS[$_idx]}"
-
-      # 操作子菜单
-      while true; do
-        clear
-        echo -e "${W}${C}  ── ${_name} ─────────────────────────────────────${N}"
-        echo ""
-
-        local _st_now="${DIM}未知${N}"
-        if svc_running "$_type" "$_svc"; then
-          _st_now="${G}运行中${N}"
-        else
-          local _rc=$?
-          (( _rc == 1 )) || { warn "运行状态未知, 已阻止服务操作"; return 1; }
-          _st_now="${Y}已停止${N}"
-        fi
-        echo -e "  当前状态：${_st_now}"
-        echo ""
-
-        input_choose "${_name} 操作" "启动" "停止" "重启"
-        [[ $INPUT_RESULT -eq -1 ]] && break
-
-        echo ""
-        case $INPUT_RESULT in
-          0)
-            if [[ "$_type" == "docker" ]]; then
-              dc_cmd start "$_svc"
-            else
-              systemctl start "$_svc" 2>&1
-            fi
-            log "$_name 已启动"
-            ;;
-          1)
-            if [[ "$_type" == "docker" ]]; then
-              dc_cmd stop "$_svc"
-            else
-              systemctl stop "$_svc" 2>&1
-            fi
-            log "$_name 已停止"
-            ;;
-          2)
-            if [[ "$_type" == "docker" ]]; then
-              dc_cmd restart "$_svc"
-            else
-              systemctl restart "$_svc" 2>&1
-            fi
-            log "$_name 已重启"
-            ;;
-        esac
-        # 状态已变更，刷新 docker 快照，避免循环重绘读到旧缓存
-        _docker_ps_refresh
-        break_end
-      done
+    if [[ "$_key" =~ ^(SINGBOX|CADDY)$ && "$_source" == installed ]]; then
+      info "代理相关服务的停止和重启须经独立管理通道与回退流程"
     fi
+    _choices+=(history)
+    _labels+=("查看操作记录")
+    input_choose "$_name 操作" "${_labels[@]}"
+    [[ $INPUT_RESULT -eq -1 ]] && return 0
+    _action=${_choices[$INPUT_RESULT]}
+    if [[ "$_action" == history ]]; then
+      _service_show_history "$_entry"
+    elif python3 -B "$_AI_STACK_DIR/service_control.py" --base "$BASE_DIR" control "$_action" "$_entry"; then
+      log "$_name 已完成$(_service_action_label "$_action")，状态已核验"
+    fi
+    read -erp "  按回车继续..." _ || return 0
+  done
+}
+
+manage_services() {
+  local _entry _key _name _rest _snapshot _source _actual _desired _stamp _last _result _actions
+  local -a _entries=("${SVC_REGISTRY_STACK[@]}" "FRPS|FRP 服务端|systemd|frps") _labels _keys
+  local -A _names=() _specs=()
+  for _entry in "${_entries[@]}"; do
+    IFS='|' read -r _key _name _rest <<< "$_entry"
+    _names[$_key]=$_name
+    _specs[$_key]=$_entry
+  done
+  while true; do
+    print_header "服务状态与控制"
+    _snapshot=$(_service_snapshot "${_entries[@]}") || return 1
+    _labels=(); _keys=()
+    while IFS='|' read -r _key _source _actual _desired _stamp _last _result _actions; do
+      _keys+=("$_key")
+      _labels+=("${_names[$_key]}  $(_service_format "$_source" "$_actual" "$_desired" "$_result")")
+    done <<< "$_snapshot"
+    input_choose "选择服务" "${_labels[@]}"
+    [[ $INPUT_RESULT -eq -1 ]] && return 0
+    _key=${_keys[$INPUT_RESULT]}
+    _service_detail "${_specs[$_key]}" "${_names[$_key]}"
   done
 }
 

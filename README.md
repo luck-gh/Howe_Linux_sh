@@ -92,6 +92,17 @@ modules/             # 功能模块入口
 - 支持 `up/start --wait` 的 Docker Compose v2（升级与恢复等待健康检查）
 - sing-box 1.11+（代理服务，静态 IP 多用户路由依赖此版本）
 
+## 服务状态与控制
+
+从「AI 服务栈管理 → 服务管理」选择容器、系统服务或 FRP。配置查询与修改页也提供服务管理入口。独立查询与控制命令如下。
+
+```bash
+bash ai_stack/ai-stack-setup.sh service-status
+bash ai_stack/ai-stack-setup.sh service-control
+```
+
+状态页只读。已配置的 Compose 服务会区分本地镜像、容器和运行状态。启动缺少容器的服务时使用已有镜像。每次人工操作及其核验结果写入 `BASE_DIR/service-control.sqlite3`，详情可查看最近十次。曾经确认应运行的服务随后停止时，状态及启动选项会高亮。没有操作记录的旧服务只显示实际状态，可执行一次启动来建立预期。Caddy 和 sing-box 的停止或重启走独立代理保护流程。
+
 ## 开发验证
 
 ```bash

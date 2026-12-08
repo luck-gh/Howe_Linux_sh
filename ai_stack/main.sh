@@ -12,24 +12,9 @@ service_stack_menu() {
     if [[ -f "$BASE_DIR/.env" ]]; then
       source "$BASE_DIR/.env" 2>/dev/null
       VPS_IP="$PUBLIC_IP"
-      detect_installed_services || return 1
       echo -e "  ${G}已安装${N}"
       [[ -n "${DOMAIN:-}" ]] && echo -e "  域名：${C}${DOMAIN}${N}"
-      local _running=0 _total=0 _unknown=0
-      for _entry in "${SVC_REGISTRY_STACK[@]}"; do
-        IFS='|' read -r _key _name _type _target <<< "$_entry"
-        local _var="SVC_${_key}_INSTALLED"
-        [[ "${!_var}" != "true" ]] && continue
-        ((_total++))
-        local _state_rc=0
-        svc_running "$_type" "$_target" || _state_rc=$?
-        case $_state_rc in
-          0) ((_running++)) ;;
-          1) ;;
-          *) ((_unknown++)) ;;
-        esac
-      done
-      echo -e "  运行中：${_running}/${_total} 个服务 (状态未知 ${_unknown})"
+      _service_status_page true || warn "服务运行状态待核对"
     else
       echo -e "  ${DIM}未安装${N}"
     fi
@@ -761,6 +746,10 @@ main() {
     return $?
   fi
   [[ $EUID -ne 0 ]] && err "请用 root 运行：sudo bash $0"
+  case "${1:-}" in
+    service-status) show_service_status; return $? ;;
+    service-control) manage_services; return $? ;;
+  esac
   [[ -f /etc/os-release ]] || err "无法识别操作系统"
   print_header "AI 服务栈 — 查询当前状态"
   detect_public_ips
@@ -774,24 +763,9 @@ main() {
     if [[ -f "$BASE_DIR/.env" ]]; then
       source "$BASE_DIR/.env" 2>/dev/null
       VPS_IP="$PUBLIC_IP"
-      detect_installed_services || return 1
       echo -e "  ${W}服务栈${N}  ${G}已安装${N}"
       [[ -n "${DOMAIN:-}" ]] && echo -e "  域名：${C}${DOMAIN}${N}"
-      local _running=0 _total=0 _unknown=0
-      for _entry in "${SVC_REGISTRY_STACK[@]}"; do
-        IFS='|' read -r _key _name _type _target <<< "$_entry"
-        local _var="SVC_${_key}_INSTALLED"
-        [[ "${!_var}" != "true" ]] && continue
-        ((_total++))
-        local _state_rc=0
-        svc_running "$_type" "$_target" || _state_rc=$?
-        case $_state_rc in
-          0) ((_running++)) ;;
-          1) ;;
-          *) ((_unknown++)) ;;
-        esac
-      done
-      echo -e "  运行中：${_running}/${_total} 个服务 (状态未知 ${_unknown})"
+      _service_status_page true || warn "服务运行状态待核对"
     else
       echo -e "  ${W}服务栈${N}  ${DIM}未安装${N}"
     fi
