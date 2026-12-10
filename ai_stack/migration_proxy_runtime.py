@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import http.client
+import io
 import ipaddress
 import json
 import os
@@ -74,7 +75,7 @@ def nft_table():
     names = {item['table']['name'] for item in records if item.get('table', {}).get('family') == 'inet'}
     require(not any(name.startswith('clash_quota_') for name in names), '目标存在独立配额规则, 当前接管不覆盖它')
     if 'clash_subs' in names:
-        return command('nft', '-j', 'list', 'table', 'inet', 'clash_subs')
+        return command('nft', '-a', '-j', 'list', 'table', 'inet', 'clash_subs')
     return None
 
 
@@ -181,16 +182,26 @@ def validated_units(artifact):
                 allowed['Service'] = {'Type', 'ExecStart', 'Restart', 'RestartSec'}
                 base = str(SUBS)
                 run = ['/usr/bin/python3', f'{base}/clash_subs_stats.py', '--base', base, '--clash-subs', f'{base}/clash_subs.py']
-                expected = [run, run + ['--refresh-quality']]
+                target = run[:4]
+                expected = [target, run, run + ['--refresh-quality']]
                 if name == NATIVE[0]:
                     expected = [['/usr/bin/python3', f'{base}/clash_subs_serve.py', '--base', base,
                                  '--stats-py', f'{base}/clash_subs_stats.py', '--clash-subs', f'{base}/clash_subs.py',
                                  '--listen', '127.0.0.1', '--port', '13888']]
+                    target = [arg for arg in expected[0] if arg not in ('--stats-py', f'{base}/clash_subs_stats.py')]
+                    expected.append(target)
                     require(config.get('Install', 'WantedBy') == 'multi-user.target', '订阅服务的启用点异常')
                 require(shlex.split(config.get('Service', 'ExecStart')) in expected, '源订阅单元并非受管监听或计量入口')
             require(not config.defaults() and all(section in allowed and set(config[section]).issubset(allowed[section])
                                                     for section in config.sections()), '受管订阅单元含额外指令')
-            selected[name] = data
+            if name.endswith('.timer'):
+                config['Timer'] = {'OnCalendar': '*-*-* *:00/10:00', 'Persistent': 'true',
+                                   'OnBootSec': '2min', 'AccuracySec': '15s'}
+            else:
+                config['Service']['ExecStart'] = shlex.join(target)
+            unit = io.StringIO()
+            config.write(unit, space_around_delimiters=False)
+            selected[name] = unit.getvalue().encode()
     return selected
 
 
@@ -274,7 +285,8 @@ def prepare(candidate, package, meter_stage, source):
         (subscriptions / '.nft_state.yaml').write_bytes(sidecar)
         for name in ('subs.yaml', '.nft_state.yaml'):
             (subscriptions / name).chmod(0o600)
-        for script in ('clash_subs.py', 'clash_subs_stats.py', 'clash_subs_serve.py'):
+        for script in ('clash_subs.py', 'clash_subs_stats.py', 'clash_subs_serve.py',
+                       'clash_port_meter.py', 'clash_host_meter.py'):
             shutil.copyfile(REPO / 'doc' / script, subscriptions / script)
             (subscriptions / script).chmod(0o700)
         tools = staging / 'tools'
@@ -381,9 +393,10 @@ def boot_meter(package):
                 # 内核表因重启消失时, 从当前账本重建, 持久用量及原始零快照均保留。
                 rules = generator('nft-config', base=SUBS)
                 initial = package / 'subscriptions' / '.nft_state.yaml'
-                _, rows = meter.records((SUBS / 'subs.yaml').read_bytes())
+                document, rows = meter.records((SUBS / 'subs.yaml').read_bytes())
                 require({row['port'] for row in rows.values()} == ports, '重启时当前记账端口与事务范围不同')
-                durable.atomic_write(SUBS / '.nft_state.yaml', initial.read_bytes())
+                if 'port_meter' not in document:
+                    durable.atomic_write(SUBS / '.nft_state.yaml', initial.read_bytes())
             command('nft', '-f', '-', stdin=rules)
         table = nft_table()
     require(table is not None and meter_ports(table, ports) == ports, '专用计量表端口不符')

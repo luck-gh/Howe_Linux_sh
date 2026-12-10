@@ -70,14 +70,18 @@ def prepare(package, site_package):
         scratch.mkdir(mode=0o700)
         subscriptions = shutil.copytree(retained, scratch / 'subscriptions')
         ledger = meter.private_bytes(subscriptions / 'subs.yaml', meter.LIMIT, private=True)
-        _, rows = meter.records(ledger)
+        book, rows = meter.records(ledger)
         _, original = meter.records((SOURCE_RUNTIME / 'subscriptions/subs.yaml').read_bytes())
         runtime.require(rows.keys() <= original.keys() and all(row['port'] == original[token]['port']
                         and row['usage']['total_bytes'] >= original[token]['usage']['total_bytes']
                         for token, row in rows.items()), '保留账本的订阅身份、端口或累计用量不匹配')
         ports = {row['port'] for row in rows.values()}
-        historical = meter.historical_counters(
-            meter.private_bytes(subscriptions / '.nft_state.yaml', meter.LIMIT, private=True))
+        _, previous, _ = meter.read_ledger(subscriptions)
+        historical = meter.historical_counters(previous)
+        if 'port_meter' in book:
+            del book['port_meter']
+            ledger = yaml.safe_dump(book, allow_unicode=True, sort_keys=False).encode()
+            runtime.durable.atomic_write(subscriptions / 'subs.yaml', ledger)
         counters = {f'c-{direction}-{port}': 0 for port in ports for direction in ('in', 'out')}
         runtime.require(set(counters) <= historical.keys(), '保留的计量旁账缺少端口')
         node = old_site['roles']['node']

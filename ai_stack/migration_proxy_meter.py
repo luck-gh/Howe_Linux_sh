@@ -133,9 +133,13 @@ def historical_counters(raw):
 
 def read_ledger(base):
     raw = private_bytes(base / "subs.yaml", LIMIT)
-    _, subscriptions = records(raw)
+    document, subscriptions = records(raw)
     old_path = base / ".nft_state.yaml"
-    old = private_bytes(old_path, LIMIT) if old_path.exists() or old_path.is_symlink() else None
+    if "port_meter" in document:
+        samples = document["port_meter"]["baselines"]
+        old = yaml.safe_dump({"counters": {name: row["bytes"] for name, row in samples.items()}}).encode()
+    else:
+        old = private_bytes(old_path, LIMIT) if old_path.exists() or old_path.is_symlink() else None
     previous = historical_counters(old)
     check = {
         "account_count": len(subscriptions),
@@ -163,8 +167,7 @@ def source_snapshot(export):
                 and unit("clash-subs-stats.timer") == ordinary and unit("clash-subs-serve.service") == reader
                 and machine() == identity,
                 "源 nft 或订阅在快照期间变化")
-        old_path = LIVE / ".nft_state.yaml"
-        repeated = private_bytes(old_path, LIMIT) if old_path.exists() or old_path.is_symlink() else None
+        _, repeated, _ = read_ledger(LIVE)
         require(repeated == old, "源旧计数旁账在快照期间变化")
         record = {
             "format": 1,
@@ -210,6 +213,7 @@ def merge(candidate, source, target_exit):
                 "新鲜源账本相对已观察账本倒退")
         target["usage"] = latest
         target["disabled"] = fresh["disabled"]
+    before.pop("port_meter", None)  # 目标使用已验证的零起始计数, 不能携入源内核代际.
     return before, target_rows
 
 
@@ -286,7 +290,7 @@ def ports_from_set(value):
     raise MeterError("不支持的 nft 停用端口元素")
 
 
-def check_table(items, names, disabled):
+def check_table(items, names, disabled, *, output_guard=False):
     tables = [row["table"] for row in items if "table" in row]
     require(len(tables) == 1 and tables[0]["family"] == "inet" and tables[0]["name"] == "clash_subs",
             "目标 nft 专表标识不符")
@@ -305,19 +309,20 @@ def check_table(items, names, disabled):
             {"counter": name},
         ]}
     projected = [{"chain": row["chain"], "expr": row["expr"]} for row in rules]
-    require(projected and projected[0]["chain"] == "input" and len(projected[0]["expr"]) == 3,
-            "缺少先执行的停用端口规则")
-    match, anonymous, verdict = projected[0]["expr"]
-    condition = match.get("match", {})
-    counter = anonymous.get("counter", {})
-    require(condition.get("op") in {"==", "in"} and condition.get("right") == "@disabled_ports"
-            and condition.get("left") == {"payload": {"protocol": "tcp", "field": "dport"}}
-            and isinstance(counter, dict) and all(type(counter.get(key)) is int and counter[key] >= 0
-                                                   for key in ("packets", "bytes"))
-            and verdict == {"drop": None}, "缺少核准的停用端口 drop")
-    drop = projected[0]
-    expected = [drop]
+    expected = []
     for direction, chain, field in (("in", "input", "dport"), ("out", "output", "sport")):
+        if chain == "input" or output_guard:
+            guard = next((r for r in projected if r["chain"] == chain), {})
+            expr = guard.get("expr", [])
+            require(len(expr) == 3, f"缺少先执行的 {chain} 停用端口规则")
+            condition = expr[0].get("match", {})
+            counter = expr[1].get("counter", {})
+            require(condition.get("op") in {"==", "in"} and condition.get("right") == "@disabled_ports"
+                    and condition.get("left") == {"payload": {"protocol": "tcp", "field": field}}
+                    and isinstance(counter, dict) and all(type(counter.get(k)) is int and counter[k] >= 0
+                                                          for k in ("packets", "bytes"))
+                    and expr[2] == {"drop": None}, f"缺少核准的 {chain} 停用端口 drop")
+            expected.append(guard)
         selected = sorted((int(name.rpartition("-")[2]), name) for name in names if name.startswith(f"c-{direction}-"))
         expected.extend(counted_rule(chain, field, port, name) for port, name in selected)
     require(projected == expected, "目标 nft 实际端口计数或停用 drop 规则与生成配置不同")
@@ -340,7 +345,10 @@ def target_check(stage):
         for name, field in (("subs.yaml", "subs_sha256"), (".nft_state.yaml", "nft_state_sha256")):
             require(digest(private_bytes(LIVE / name, LIMIT)) == receipt[field], "目标账本或起始旁账未匹配候选")
         snap = json.loads(command("nft", "-j", "list", "table", "inet", "clash_subs"))
-        check_table(snap["nftables"], receipt["counter_names"], receipt["disabled_ports"])
+        rules_path = stage / ("meter.nft" if (stage / "meter.nft").exists() else "clash-subs.nft")
+        rules = private_bytes(rules_path, LIMIT, private=True)
+        check_table(snap["nftables"], receipt["counter_names"], receipt["disabled_ports"],
+                    output_guard=b"tcp sport @disabled_ports counter drop" in rules)
     if receipt["kind"] == "target-meter-recovered-zero":
         print("PROXY_METER_INITIAL_ZERO_VERIFIED_RETAINED_LEDGER")
     else:

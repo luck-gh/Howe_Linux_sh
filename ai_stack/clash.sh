@@ -114,16 +114,12 @@ setup_clash_subscription() {
   local _repo_doc="${_AI_STACK_DIR%/}/doc"
   mkdir -p "$_dir/output"
 
-  # 总是覆盖 clash_subs.py + clash_subs_stats.py + clash_subs_serve.py（脚本由仓库分发，用户不应改）
-  [[ -f "$_repo_doc/clash_subs.py" ]] || { warn "未找到 $_repo_doc/clash_subs.py"; return 1; }
-  cp "$_repo_doc/clash_subs.py" "$(_clash_py)"
-  chmod 0755 "$(_clash_py)"
-  [[ -f "$_repo_doc/clash_subs_stats.py" ]] || { warn "未找到 $_repo_doc/clash_subs_stats.py"; return 1; }
-  cp "$_repo_doc/clash_subs_stats.py" "$(_clash_stats_py)"
-  chmod 0755 "$(_clash_stats_py)"
-  [[ -f "$_repo_doc/clash_subs_serve.py" ]] || { warn "未找到 $_repo_doc/clash_subs_serve.py"; return 1; }
-  cp "$_repo_doc/clash_subs_serve.py" "$(_clash_serve_py)"
-  chmod 0755 "$(_clash_serve_py)"
+  # 管理仓库是计量、订阅和发布脚本的分发来源.
+  local _script
+  for _script in clash_subs.py clash_subs_stats.py clash_subs_serve.py clash_host_meter.py clash_port_meter.py; do
+    [[ -f "$_repo_doc/$_script" ]] || { warn "缺少订阅组件 $_script"; return 1; }
+    install -m 0755 "$_repo_doc/$_script" "$_dir/$_script" || return 1
+  done
   rm -f "$_dir/render_clash_sub.py"   # 清理旧脚本
 
   if [[ ! -f "$_dir/nodes.yaml" ]]; then
@@ -214,80 +210,34 @@ PY
   setup_clash_serve_service
 }
 
-# 部署流量统计 systemd unit + timer（每 stats_refresh_minutes 分钟运行）
-# stats_refresh_minutes = 0 → 关闭 timer（仅保留 serve.py 按需刷新）
+# 轻量计量由单个 oneshot 按固定壁钟网格触发.
 setup_clash_stats_timer() {
   $INST_SINGBOX || return 0
-
-  # 读取刷新策略配置
-  local _mode _interval _daily_time _force
-  _mode=$(python3 "$(_clash_py)" --base "$(_clash_dir)" get-setting refresh_mode 2>/dev/null || echo "interval")
-  _interval=$(python3 "$(_clash_py)" --base "$(_clash_dir)" get-setting stats_refresh_minutes 2>/dev/null || echo 10)
-  _daily_time=$(python3 "$(_clash_py)" --base "$(_clash_dir)" get-setting daily_refresh_time 2>/dev/null || echo "03:00")
-  _force=$(python3 "$(_clash_py)" --base "$(_clash_dir)" get-setting refresh_force_recheck 2>/dev/null || echo "false")
-  [[ "$_interval" =~ ^[0-9]+$ ]] || _interval=10
-  [[ "$_mode" =~ ^(interval|daily|off)$ ]] || _mode="interval"
-
-  # refresh_mode=off: 关闭定时器
-  if [[ "$_mode" == "off" ]]; then
-    systemctl disable --now clash-subs-stats.timer 2>/dev/null || true
-    systemctl stop clash-subs-stats.service 2>/dev/null || true
-    rm -f /etc/systemd/system/clash-subs-stats.timer \
-          /etc/systemd/system/clash-subs-stats.service
-    systemctl daemon-reload
-    log "自动刷新已关闭（仅 serve 按需刷新 + 手动同步）"
-    return 0
-  fi
-
-  # 构建 ExecStart 命令（根据 refresh_force_recheck 决定是否带 --refresh-quality）
-  local _exec_cmd="/usr/bin/python3 $(_clash_stats_py) --base $(_clash_dir) --clash-subs $(_clash_py)"
-  if [[ "$_force" == "true" ]]; then
-    _exec_cmd="$_exec_cmd --refresh-quality"
-  fi
-
   cat > /etc/systemd/system/clash-subs-stats.service <<UNIT
 [Unit]
-Description=Clash 订阅流量统计 + 限流执法
+Description=Clash 订阅与整机流量计量
 After=sing-box.service nftables.service
 [Service]
 Type=oneshot
-ExecStart=${_exec_cmd}
+ExecStart=/usr/bin/python3 $(_clash_stats_py) --base $(_clash_dir)
 UNIT
-
-  # 根据 refresh_mode 生成不同的 timer 配置
-  if [[ "$_mode" == "daily" ]]; then
-    cat > /etc/systemd/system/clash-subs-stats.timer <<UNIT
+  cat > /etc/systemd/system/clash-subs-stats.timer <<UNIT
 [Unit]
-Description=Clash 订阅流量统计定时器（每天 ${_daily_time}）
+Description=Clash 订阅与整机流量计量定时器
 [Timer]
-OnCalendar=*-*-* ${_daily_time}:00
-Persistent=true
-AccuracySec=1min
-[Install]
-WantedBy=timers.target
-UNIT
-    log "自动刷新已启用（日刷新模式：每天 ${_daily_time}，强制重检测=${_force}）"
-  else
-    # interval 模式
-    cat > /etc/systemd/system/clash-subs-stats.timer <<UNIT
-[Unit]
-Description=Clash 订阅流量统计定时器（每 ${_interval} 分钟）
-[Timer]
+OnCalendar=*-*-* *:00/10:00
 OnBootSec=2min
-OnUnitActiveSec=${_interval}min
+Persistent=true
 AccuracySec=15s
 [Install]
 WantedBy=timers.target
 UNIT
-    log "自动刷新已启用（间隔模式：每 ${_interval} 分钟，强制重检测=${_force}）"
-  fi
-
-  systemctl daemon-reload
-  systemctl enable --now clash-subs-stats.timer 2>/dev/null
+  systemctl daemon-reload || return 1
+  systemctl enable --now clash-subs-stats.timer || return 1
+  log "Clash 订阅与整机轻量计量已启用（每 10 分钟）"
 }
 
-# 部署按需刷新 HTTP 服务（监听 127.0.0.1:13888，由 caddy /sub/* 反代过来）
-# 客户端每次拉订阅都会触发一次 5 秒防抖的 stats 流水线，header 永远是最新数据
+# 原 HTTP 服务同时负责按需和定时生成订阅.
 setup_clash_serve_service() {
   $INST_SINGBOX || return 0
   cat > /etc/systemd/system/clash-subs-serve.service <<UNIT
@@ -296,7 +246,7 @@ Description=Clash 订阅按需刷新 HTTP 服务（127.0.0.1:${CLASH_SERVE_PORT}
 After=sing-box.service nftables.service
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 $(_clash_serve_py) --base $(_clash_dir) --stats-py $(_clash_stats_py) --clash-subs $(_clash_py) --listen 127.0.0.1 --port ${CLASH_SERVE_PORT}
+ExecStart=/usr/bin/python3 $(_clash_serve_py) --base $(_clash_dir) --clash-subs $(_clash_py) --listen 127.0.0.1 --port ${CLASH_SERVE_PORT}
 Restart=on-failure
 RestartSec=3s
 [Install]
@@ -646,12 +596,10 @@ _clash_menu_edit() {
   done
   if python3 "$(_clash_py)" --base "$(_clash_dir)" "${_args[@]}"; then
     local _final="${_values[0]:-$_name}"
-    # 改完字段后跑一遍 stats 流水线：会做 enforce → render --all → 同步 nft
-    # disabled_ports，让"扩额度/续期 → 立即恢复 / 缩额度 → 立即断网"即时生效
-    python3 "$(_clash_stats_py)" --base "$(_clash_dir)" --clash-subs "$(_clash_py)" || \
-      python3 "$(_clash_py)" --base "$(_clash_dir)" render --name "$_final"
-    write_caddyfile
-    reload_clash_subscription
+    write_caddyfile || return 1
+    reload_clash_subscription || return 1
+    python3 "$(_clash_stats_py)" --base "$(_clash_dir)" --subscription-now || return 1
+    python3 "$(_clash_py)" --base "$(_clash_dir)" render --all || return 1
     _clash_print_url "$_final"
   fi
 }
@@ -731,8 +679,6 @@ _clash_menu_remove() {
 _clash_menu_defaults() {
   print_header "Clash 默认值"
   _clash_query defaults || return 1
-  local _old_s
-  _old_s=$(_clash_query get-setting stats_refresh_minutes) || return 1
 
   local -a _labels=(
     "默认流量 GB"
@@ -769,15 +715,11 @@ _clash_menu_defaults() {
     [[ -n "${_values[$i]}" ]] && _args+=("${_flags[$i]}" "${_values[$i]}")
   done
   python3 "$(_clash_py)" --base "$(_clash_dir)" "${_args[@]}" || return 1
-  # stats_refresh_minutes 改了 → 重写 timer unit + restart
-  local _new_s="${_values[4]}"
-  if [[ -n "$_new_s" && "$_new_s" != "$_old_s" ]]; then
-    setup_clash_stats_timer
-  fi
+
 }
 
 # 子菜单：刷新配置（自动刷新开关 + 间隔分钟数）
-# 与 [5] 默认值菜单中的 stats_refresh_minutes 同源；0 = 关闭 timer
+# 与 [5] 默认值菜单中的 stats_refresh_minutes 同源, 仅控制自动生成。
 _clash_menu_auto_refresh() {
   while true; do
     print_header "Clash 自动刷新设置"
@@ -818,7 +760,7 @@ _clash_menu_auto_refresh() {
     echo -e "    ├─ 刷新模式         : $_mode_show"
     echo -e "    ├─ 定时刷新重检测IP : $_force_show"
     echo -e "    ├─ IP质量缓存有效期 : ${_cache_hours} 小时"
-    echo -e "    └─ timer 服务状态   : $_timer_st"
+    echo -e "    └─ 计量定时器状态   : $_timer_st"
     echo ""
     echo -e "    ${W}[1]${N} 切换刷新模式 (间隔 / 日刷新 / 关闭)"
     echo -e "    ${W}[2]${N} 间隔模式: 设置刷新间隔 (分钟)"
@@ -868,7 +810,6 @@ _refresh_switch_mode() {
     info "未变更"
   else
     python3 "$(_clash_py)" --base "$(_clash_dir)" defaults --refresh-mode "$_new" >/dev/null || return 1
-    setup_clash_stats_timer
     info "刷新模式已切换为: $_new"
   fi
 }
@@ -886,7 +827,6 @@ _refresh_set_interval() {
     info "未变更"
   else
     python3 "$(_clash_py)" --base "$(_clash_dir)" defaults --stats-refresh-minutes "$_v" >/dev/null || return 1
-    setup_clash_stats_timer
     info "刷新间隔已设置为: $_v 分钟"
   fi
 }
@@ -898,13 +838,12 @@ _refresh_set_daily_time() {
   ask _v "每天刷新时间 HH:MM（当前 ${_cur}）"
   if [[ -z "$_v" ]]; then
     info "未变更"
-  elif ! [[ "$_v" =~ ^[0-2][0-9]:[0-5][0-9]$ ]]; then
+  elif ! [[ "$_v" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
     warn "格式错误，需 HH:MM (如 03:00)"
   elif [[ "$_v" == "$_cur" ]]; then
     info "未变更"
   else
     python3 "$(_clash_py)" --base "$(_clash_dir)" defaults --daily-refresh-time "$_v" >/dev/null || return 1
-    setup_clash_stats_timer
     info "日刷新时间已设置为: 每天 $_v"
   fi
 }
@@ -921,7 +860,6 @@ _refresh_toggle_force_recheck() {
     info "定时刷新将强制重新检测所有 IP 质量（慢，更准确）"
   fi
   python3 "$(_clash_py)" --base "$(_clash_dir)" defaults --refresh-force-recheck "$_new" >/dev/null || return 1
-  setup_clash_stats_timer
 }
 
 _refresh_set_cache_hours() {
@@ -1813,7 +1751,7 @@ refresh_clash_subscription() {
     echo -e "    ${W}[3]${N} 编辑订阅（配置 / 复位本期用量 / 统一到期日）"
     echo -e "    ${W}[4]${N} 删除订阅"
     echo -e "    ${W}[5]${N} 修改默认值"
-    echo -e "    ${W}[6]${N} 刷新配置（自动刷新开关 / 间隔分钟数；0 = 关闭 timer，仅 serve 按需刷新）"
+    echo -e "    ${W}[6]${N} 订阅生成（定时 / 按需；轻量计量独立运行）"
     echo -e "    ${W}[7]${N} 同步配置（重渲染 yaml + 同步 Caddyfile / sing-box / nft，仅在变化时重启）"
     echo -e "    ${W}[8]${N} 静态 IP 资源管理（默认池 / 订阅池，host:port:user:password）"
     echo -e "    ${W}[9]${N} IP 检测（[自建]/[外购]/[静态] 节点名后缀质量分）"

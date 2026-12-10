@@ -57,8 +57,11 @@ main() {
       test)     mod_test_main ;;
       info)     preflight; show_system_info ;;
       migration-status) shift; python3 -B "$HOWE_DIR/ai_stack/migration_status.py" "$@" ;;
+      clash-meter) shift; python3 -B "$HOWE_DIR/ai_stack/doc/clash_subs_stats.py" "$@" ;;
+      clash-host-meter) shift; python3 -B "$HOWE_DIR/ai_stack/doc/clash_host_meter.py" --base /opt/ai-stack/clash "$@" ;;
+      clash-meter-release) shift; python3 -B "$HOWE_DIR/ai_stack/clash_meter_release.py" "$@" ;;
       update-self) howe_update_self "${2:-$HOWE_DIR}" "${3:-}" ;;
-      *)        echo "用法: $0 [system|memmgr|docker|security|network|ai-stack|test|info|migration-status|update-self]" ;;
+      *)        echo "用法: $0 [system|memmgr|docker|security|network|ai-stack|test|info|migration-status|clash-meter|clash-host-meter|clash-meter-release|update-self]" ;;
     esac
     return
   fi

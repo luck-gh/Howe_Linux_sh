@@ -60,6 +60,8 @@ import ipaddress
 import os
 import re
 import secrets
+import stat
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -1316,8 +1318,44 @@ def read_subs_normalized(base):
     return subs
 
 
+def subscription_document(base, rows):
+    document = load_yaml(paths(base)["subs"])
+    document["subscriptions"] = rows
+    return document
+
+
+def dump_ledger(path, document):
+    """同盘临时文件替换订阅账本, 同步内容和目录项后返回."""
+    path = Path(path)
+    existing = path.lstat() if path.exists() or path.is_symlink() else None
+    if existing and not stat.S_ISREG(existing.st_mode):
+        raise ValueError("订阅账本须为普通文件")
+    candidate = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".subs-", delete=False,
+                                         mode="w", encoding="utf-8") as stream:
+            candidate = Path(stream.name)
+            if existing:
+                if hasattr(os, "fchown"):
+                    os.fchown(stream.fileno(), existing.st_uid, existing.st_gid)
+                os.chmod(candidate, stat.S_IMODE(existing.st_mode))
+            yaml.safe_dump(document, stream, allow_unicode=True, sort_keys=False, width=4096)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(candidate, path)
+        if os.name == "posix":
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        if candidate is not None:
+            candidate.unlink(missing_ok=True)
+
+
 def write_subs(base, subs):
-    dump_yaml(paths(base)["subs"], {"subscriptions": subs})
+    dump_ledger(paths(base)["subs"], subscription_document(base, subs))
 
 
 def find_sub(subs, name):
@@ -1460,6 +1498,11 @@ def fmt_sub(s, defs=None):
     cum = int(u.get("total_bytes") or 0)
     pct = (period / total_bytes * 100) if total_bytes else 0.0
     state = "停用" if s.get("disabled") else "启用"
+    if s.get("manual_disabled"):
+        state += " (人工停用)"
+    calibration = ""
+    if u.get("needs_calibration"):
+        calibration = f"      计量校准    : 待校准, 跨期待分摊 {u.get('unallocated_bytes', 0)} B\n"
     last = u.get("last_at") or "-"
     period_started = u.get("period_started") or "-"
     # 外购源显示
@@ -1503,7 +1546,7 @@ def fmt_sub(s, defs=None):
         f"      累计已用    : {fmt_bytes(cum)}\n"
         f"      流量重置日  : 每月 {s.get('reset_day', '?')} 号\n"
         f"      本期起算    : {period_started}\n"
-        f"      统计更新于  : {last}\n"
+        f"      统计更新于  : {last}\n{calibration}"
         f"      到期        : {s.get('expire', '?')}\n"
         f"      客户端拉取  : 每 {s.get('update_interval_hours', '?')} 小时\n"
         f"      节点过滤    : {s.get('nodes') or '(全部)'}\n"
@@ -1563,6 +1606,7 @@ def apply_fields(sub, args, defs, creating, all_subs):
         sub.setdefault("update_interval_hours", defs["update_interval_hours"])
         sub.setdefault("nodes", [])
         sub.setdefault("disabled", False)
+        sub["manual_disabled"] = False
         sub.setdefault("usage", _empty_usage())
         sub["usage"]["period_started"] = expected_period_start(
             date.today(), sub["reset_day"]
@@ -1721,6 +1765,9 @@ def cmd_edit(args):
     if not s:
         print(f"未找到订阅: {args.name}", file=sys.stderr)
         return 1
+    if "shared_quota" in s and any(getattr(args, key, None) is not None
+                                   for key in ("traffic_gb", "reset_day", "expire", "port")):
+        raise SystemExit("变更共享额度、账期、到期或端口前请先停止共享计量并结清两端已发额度")
     defs = read_defaults(args.base)
     apply_fields(s, args, defs, creating=False, all_subs=subs)
     if args.rename:
@@ -1739,6 +1786,8 @@ def cmd_remove(args):
     if not s:
         print(f"未找到订阅: {args.name}", file=sys.stderr)
         return 1
+    if "shared_quota" in s:
+        raise SystemExit("请先结清共享计量后再删除订阅")
     subs.remove(s)
     write_subs(args.base, subs)
     out_dir = os.path.join(paths(args.base)["output"], s["token"])
@@ -1877,13 +1926,12 @@ def cmd_defaults(args):
 # ─── render ────────────────────────────────────────────────────────
 def days_until_reset(reset_day):
     today = date.today()
-    if reset_day < today.day:
-        m = today.month + 1
-        y = today.year + (1 if m > 12 else 0)
-        m = ((m - 1) % 12) + 1
+    period_start = expected_period_start(today, reset_day)
+    if period_start.month == 12:
+        next_reset = date(period_start.year + 1, 1, period_start.day)
     else:
-        m, y = today.month, today.year
-    return (date(y, m, min(reset_day, 28)) - today).days
+        next_reset = period_start.replace(month=period_start.month + 1)
+    return (next_reset - today).days
 
 
 def make_proxy(name, n, password=None, port=None):
@@ -2027,6 +2075,12 @@ def build_subscription(base, sub, defs):
 
     head = nodes[0]
     info = []
+    if sub["name"] == "Howe":
+        if __package__:
+            from .clash_host_meter import balance_label
+        else:
+            from clash_host_meter import balance_label
+        info.append(make_proxy(balance_label(Path(base)), head, pwd, sub_port))
     if expired:
         # 套餐到期：仅显示到期日，隐藏流量/重置信息
         info.append(make_proxy(f"[自建] ⚠ 套餐已到期(已断网)到期时间为:{sub['expire']}", head, pwd, sub_port))
@@ -2223,6 +2277,8 @@ def publish_subscription_documents(base, documents):
         for index, (dest, document) in enumerate(documents):
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             candidate = os.path.join(work, f"{index}.new")
+            if Path(dest) == Path(base, "subs.yaml") and set(document) == {"subscriptions"}:
+                document = subscription_document(base, document["subscriptions"])
             dump_yaml(candidate, document)
             backup = None
             if os.path.exists(dest):
@@ -2280,7 +2336,7 @@ def cmd_pack_routes(args):
         else:
             settings = named
             config_path = paths(base)["subs"]
-            config_document = {"subscriptions": subs}
+            config_document = subscription_document(base, subs)
             affected = [named]
         overrides = dict(pack_settings(settings))
         if target == "inherit":
@@ -2514,7 +2570,7 @@ def cmd_nft_config(args):
     """
     subs = read_subs_normalized(args.base)
     ports = sorted({int(s["port"]) for s in subs if s.get("port")})
-    disabled_ports = sorted({int(s["port"]) for s in subs if s.get("port") and s.get("disabled")})
+    disabled_ports = sorted({int(s["port"]) for s in subs if s.get("port") and s.get("disabled") and "shared_quota" not in s})
 
     if not ports:
         # 空表也要输出，让 sh 能创建并保留 table（避免 stats 阶段拿不到）
@@ -2539,6 +2595,7 @@ def cmd_nft_config(args):
     lines.append("    }")
     lines.append("    chain output {")
     lines.append("        type filter hook output priority filter; policy accept;")
+    lines.append("        tcp sport @disabled_ports counter drop")
     for p in ports:
         lines.append(f"        tcp sport {p} counter name c-out-{p}")
     lines.append("    }")
@@ -2552,59 +2609,33 @@ def cmd_nft_disabled_ports(args):
     比对 nft set 的 elements，调 add/delete element 增量同步，避免 reload table 清零 counter。"""
     subs = read_subs_normalized(args.base)
     for s in subs:
-        if s.get("disabled") and s.get("port"):
+        if s.get("disabled") and s.get("port") and "shared_quota" not in s:
             print(int(s["port"]))
     return 0
 
 
 def nft_byte_counters(data):
-    return {counter["name"]: int(counter.get("bytes", 0))
+    return {counter["name"]: int(counter["bytes"])
             for entry in data.get("nftables", []) if (counter := entry.get("counter"))}
 
 
-def nft_counter_delta(current, previous):
-    # counter 被外部重建时从零起算。
-    return current - previous if current >= previous else current
-
-
 def cmd_usage_from_nft(args):
-    """从 `nft -j list table inet clash_subs` 的 JSON 输出中读 counter，做差分入账。
-    state 文件保存在 base/.nft_state.yaml，记录每个 counter 上次的 bytes 值。
-    第一次运行：建 state，零差分。后续：差分 = 当前 - 上次，累加到 usage。"""
-    import json as _json
-    raw = sys.stdin.read() if args.json == "-" else open(args.json).read()
-    data = _json.loads(raw)
-    counters = nft_byte_counters(data)
-
-    state_path = os.path.join(args.base, ".nft_state.yaml")
-    state = load_yaml(state_path) or {}
-    prev = state.get("counters") or {}
-
-    subs = read_subs_normalized(args.base)
-    by_port = {int(s["port"]): s for s in subs if s.get("port")}
-
-    new_state = {"counters": dict(counters), "last_at": now_iso()}
-    changed = False
-    for port, s in by_port.items():
-        cin = counters.get(f"c-in-{port}", 0)
-        cout = counters.get(f"c-out-{port}", 0)
-        pin = prev.get(f"c-in-{port}", 0)
-        pout = prev.get(f"c-out-{port}", 0)
-        din = nft_counter_delta(cin, pin)
-        dout = nft_counter_delta(cout, pout)
-        delta = din + dout
-        if delta > 0:
-            u = s["usage"]
-            u["period_bytes"] = int(u.get("period_bytes") or 0) + delta
-            u["total_bytes"] = int(u.get("total_bytes") or 0) + delta
-            u["last_at"] = now_iso()
-            changed = True
-            if args.verbose:
-                print(f"  {s['name']:<16} port={port}  in={din} out={dout} → +{delta} B")
-
-    if changed:
-        write_subs(args.base, subs)
-    dump_yaml(state_path, new_state)
+    """在外部维护事务中结算已有 nft 快照."""
+    import json
+    if __package__:
+        from . import clash_port_meter as meter
+    else:
+        import clash_port_meter as meter
+    raw = sys.stdin.read() if args.json == "-" else Path(args.json).read_text(encoding="utf-8")
+    document = meter.read_document(args.base)
+    booked, missing = meter.account(document, json.loads(raw), datetime.now().astimezone(), meter.boot_id())
+    document["port_meter"]["enforcement"] = "pending"
+    meter.save(args.base, document)
+    if args.verbose:
+        print(f"本次入账 {booked} B")
+    if missing:
+        print("计数缺失: " + ", ".join(missing), file=sys.stderr)
+        return 2
     return 0
 
 
@@ -2618,6 +2649,8 @@ def cmd_record_usage(args):
     if not s:
         print(f"未找到订阅: {args.name}", file=sys.stderr)
         return 1
+    if "shared_quota" in s:
+        raise SystemExit("共享计量启用期间不能手工增加用量")
     delta = int(args.up or 0) + int(args.down or 0)
     if delta < 0:
         print("delta 不能为负", file=sys.stderr)
@@ -2636,6 +2669,8 @@ def cmd_reset_period(args):
     today = date.today()
     changed = False
     for s in subs:
+        if "shared_quota" in s:
+            continue
         rd = int(s.get("reset_day", 1))
         expected = expected_period_start(today, rd)
         cur = s["usage"].get("period_started") or ""
@@ -2653,29 +2688,25 @@ def cmd_reset_period(args):
     return 0
 
 
+def remember_manual_state(row):
+    # 老账本只保存合并标志. 已停用但原因不明时维持停用, 由人工显式启用.
+    row.setdefault("manual_disabled", bool(row.get("disabled")))
+
+
+def apply_disabled_state(row, today):
+    remember_manual_state(row)
+    quota = int(row["traffic_gb"]) * 1024 ** 3
+    expired = bool(row.get("expire") and parse_date(row["expire"]) < today)
+    row["disabled"] = bool(row["manual_disabled"] or expired
+                           or (quota > 0 and row["usage"]["period_bytes"] >= quota))
+
+
 def cmd_enforce(args):
-    """根据流量 / 到期重新计算 disabled，输出变更。"""
-    subs = read_subs_normalized(args.base)
-    today = date.today()
-    changed = False
-    for s in subs:
-        total_bytes = int(s.get("traffic_gb", 0)) * 1024 * 1024 * 1024
-        used = int(s["usage"].get("period_bytes") or 0)
-        over_quota = total_bytes > 0 and used >= total_bytes
-        expired = False
-        if s.get("expire"):
-            try:
-                expired = parse_date(s["expire"]) < today
-            except ValueError:
-                pass
-        should_disable = bool(over_quota or expired)
-        if bool(s.get("disabled")) != should_disable:
-            s["disabled"] = should_disable
-            reason = "quota" if over_quota else "expired" if expired else "ok"
-            print(f"enforce: {s['name']} → disabled={should_disable} ({reason})")
-            changed = True
-    if changed:
-        write_subs(args.base, subs)
+    rows = read_subs_normalized(args.base)
+    for row in rows:
+        if "shared_quota" not in row:
+            apply_disabled_state(row, date.today())
+    write_subs(args.base, rows)
     return 0
 
 
@@ -2685,7 +2716,10 @@ def cmd_set_disabled(args):
     if not s:
         print(f"未找到订阅: {args.name}", file=sys.stderr)
         return 1
-    s["disabled"] = bool(args.value)
+    if "shared_quota" in s:
+        raise SystemExit("共享订阅的端口状态由双端授权管理, 修改前请先结清并解除绑定")
+    s["manual_disabled"] = args.value
+    apply_disabled_state(s, date.today())
     write_subs(args.base, subs)
     print(f"{args.name}: disabled={s['disabled']}")
     return 0
@@ -2824,6 +2858,14 @@ def cmd_static_list(args):
 
 
 # ─── argparse 装配 ─────────────────────────────────────────────────
+def parse_switch(value):
+    values = {"1": True, "true": True, "on": True, "yes": True,
+              "0": False, "false": False, "off": False, "no": False}
+    if value.lower() not in values:
+        raise argparse.ArgumentTypeError("请输入 true 或 false")
+    return values[value.lower()]
+
+
 def build_parser():
     p = argparse.ArgumentParser(description="Clash 订阅管理 + 渲染")
     p.add_argument("--base", default="/opt/ai-stack/clash", help="clash 目录(默认 /opt/ai-stack/clash)")
@@ -2994,7 +3036,7 @@ def build_parser():
 
     sd = sub.add_parser("set-disabled")
     sd.add_argument("name")
-    sd.add_argument("--value", type=lambda v: v.lower() in ("1", "true", "yes", "on"), required=True)
+    sd.add_argument("--value", type=parse_switch, required=True)
 
     gs = sub.add_parser("get-setting")
     gs.add_argument("key")
@@ -3049,16 +3091,19 @@ def main():
     # Linux 的菜单、定时入账和 HTTP 刷新都通过此 CLI 写相同的配置/发布文件.
     # 在现有目录上加锁, 避免服务包批量保存覆盖同时写入的账单或刚刷新的订阅.
     writes = args.cmd in ("add", "edit", "remove", "render", "defaults", "set-disabled",
-                          "record-usage", "reset-period", "enforce", "node-endpoint", "dns-routing")
+                          "record-usage", "reset-period", "enforce", "usage-from-nft", "node-endpoint", "dns-routing",
+                          "clear-external-cache")
     if args.cmd == "pack-routes":
         writes = bool(args.set or args.apply)
     if writes and os.name == "posix" and os.path.isdir(args.base):
         import fcntl
-        # 生产统计持有这把锁并通过子进程执行 render, 只有外部的服务包写操作参与竞争.
+        # usage-from-nft 接收持有外层锁的拓扑维护快照. 其余账本写入与该事务串行.
         stats_lock = None
         try:
-            if args.cmd == "pack-routes" and os.path.realpath(args.base) == "/opt/ai-stack/clash":
-                stats_lock = os.open("/run/clash_subs.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+            edits_ledger = args.cmd in ("add", "edit", "remove", "pack-routes", "set-disabled",
+                                        "record-usage", "reset-period", "enforce")
+            if edits_ledger and os.path.realpath(args.base) == "/opt/ai-stack/clash":
+                stats_lock = os.open("/run/clash_subs.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
                 fcntl.flock(stats_lock, fcntl.LOCK_EX)
             directory = os.open(args.base, os.O_RDONLY | os.O_DIRECTORY)
             try:

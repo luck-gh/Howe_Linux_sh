@@ -2,39 +2,33 @@
 """统一 Clash 订阅到期日或复位本期用量。"""
 
 import argparse
-from contextlib import contextmanager, ExitStack, redirect_stderr, redirect_stdout
-from datetime import date
-import fcntl
+from contextlib import redirect_stderr
+from copy import deepcopy
+from datetime import date, datetime
+import hashlib
 import io
 import ipaddress
-import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
-import tempfile
 from urllib.parse import urlsplit
 
 from doc import clash_subs as subs
-from doc import clash_subs_stats as stats
+from doc import clash_port_meter as meter
 
 
 PRODUCTION_BASE = Path('/opt/ai-stack/clash')
 
 
-@contextmanager
-def subscription_lock(base):
-    # 与 HTTP 和计量刷新保持同一锁顺序，避免覆盖同时入账的用量。
-    with ExitStack() as resources:
-        if Path(base) == PRODUCTION_BASE:
-            stats_fd = os.open(stats.LOCK_PATH, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-            resources.callback(os.close, stats_fd)
-            fcntl.flock(stats_fd, fcntl.LOCK_EX)
-        directory = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
-        resources.callback(os.close, directory)
-        fcntl.flock(directory, fcntl.LOCK_EX)
-        yield
+def inputs(base, rows):
+    paths = [Path(base, name) for name in ("subs.yaml", "defaults.yaml", "template.yaml", "nodes.yaml")]
+    paths.extend(Path(subs.output_path(base, row)) for row in rows)
+    return [hashlib.sha256(path.read_bytes()).digest() if path.exists() else None for path in paths]
+
+
+def current_disabled_set():
+    return meter.disabled_ports(meter.nft_json("list", "set", "inet", "clash_subs", "disabled_ports"))
 
 
 def has_literal_ip(value):
@@ -91,23 +85,21 @@ def expiry_candidate(base, value):
     raw = subs.read_subs(base)
     if not raw:
         raise ValueError('没有可设置的订阅')
+    if any("shared_quota" in row for row in raw):
+        raise ValueError("共享订阅到期日需要通过共享账本修改")
+    defaults = subs.read_defaults(base)
+    updated, blocked = [], set()
     for row in raw:
-        row['expire'] = value
-    with tempfile.TemporaryDirectory(prefix='.expiry-', dir=base) as staged:
-        shutil.copyfile(subs.paths(base)['defaults'], subs.paths(staged)['defaults'])
-        subs.write_subs(staged, raw)
-        with redirect_stdout(io.StringIO()) as output:
-            subs.cmd_enforce(argparse.Namespace(base=staged))
-            output.truncate(0)
-            output.seek(0)
-            subs.cmd_nft_disabled_ports(argparse.Namespace(base=staged))
-        blocked = {int(port) for port in output.getvalue().splitlines()}
-        updated = subs.read_subs_normalized(staged)
-    for original, computed in zip(raw, updated, strict=True):
-        if (original.get('token') != computed['token'] or not original.get('port')
-                or int(original['port']) != int(computed['port'])):
+        if not row.get('port') or not row.get('token'):
             raise ValueError('订阅标识或端口须先由常规管理入口核对')
-        original['disabled'] = computed.get('disabled', False)
+        subs.remember_manual_state(row)
+        row['expire'] = value
+        candidate = subs._normalize_sub(deepcopy(row), defaults, updated)
+        subs.apply_disabled_state(candidate, date.today())
+        row['disabled'] = candidate['disabled']
+        if row['disabled']:
+            blocked.add(int(row['port']))
+        updated.append(candidate)
     return raw, updated, blocked
 
 
@@ -116,10 +108,12 @@ def change_ports(before, after):
     for action, ports in (('delete', before - after), ('add', after - before)):
         if ports:
             elements = ', '.join(str(port) for port in sorted(ports))
-            commands.append(f'{action} element {stats.NFT_TABLE} disabled_ports {{ {elements} }}')
+            commands.append(f'{action} element inet clash_subs disabled_ports {{ {elements} }}')
     if commands:
         subprocess.run(['nft', '-f', '-'], input='\n'.join(commands) + '\n', text=True, capture_output=True,
                        check=True, timeout=10)
+    if current_disabled_set() != after:
+        raise ValueError("限额未生效: 停用端口回读不符")
 
 
 def publish_with_ports(base, documents, original, desired):
@@ -129,7 +123,7 @@ def publish_with_ports(base, documents, original, desired):
     except OSError:
         try:
             change_ports(desired, original)
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise ValueError('订阅保存失败且端口回退未完成，请立即核对停用端口') from exc
         raise
 
@@ -144,66 +138,63 @@ def set_expiry(base, value, apply):
         return
     if Path(base) != PRODUCTION_BASE:
         raise ValueError('实际应用要求受管生产订阅目录')
-    raw, updated, desired = expiry_candidate(base, value)
-    defaults = subs.read_defaults(base)
+    with meter.ledger_lock(base, coordinate_nft=True):
+        raw, updated, desired = expiry_candidate(base, value)
+        original_inputs = inputs(base, updated)
+        document = subs.subscription_document(base, raw)
+        if 'port_meter' in document:
+            document['port_meter']['desired_ports'] = sorted(desired)
+        defaults = subs.read_defaults(base)
     # 批量修改日期优先沿用已有外购和评分缓存。
     defaults['stats_refresh_minutes'] = 0
     for row in updated:
         load_external(base, row, defaults)
     documents = [render_document(base, row, defaults) for row in updated]
-    documents.append((subs.paths(base)['subs'], {'subscriptions': raw}))
-    publish_with_ports(base, documents, stats.current_disabled_set(), desired)
+    documents.append((subs.paths(base)['subs'], document))
+    with meter.ledger_lock(base, coordinate_nft=True):
+        if inputs(base, updated) != original_inputs:
+            raise ValueError('生成期间订阅已变更, 请重新应用')
+        publish_with_ports(base, documents, current_disabled_set(), desired)
     print(f'已将 {len(raw)} 条订阅的到期日设置为 {value}')
 
 
 def reset_usage(base, names):
     if Path(base) != PRODUCTION_BASE:
         raise ValueError('实际复位要求受管生产订阅目录')
-    raw = subs.read_subs(base)
-    selected = [subs.find_sub(raw, name) for name in dict.fromkeys(names)]
-    if any(row is None for row in selected):
-        raise ValueError('所选订阅已变更，请返回菜单重新选择')
-    if any('shared_quota' in row for row in selected):
-        raise ValueError('共享计量订阅需通过共享账本处理')
+    with meter.ledger_lock(base, coordinate_nft=True):
+        document = meter.read_document(base)
+        raw = document['subscriptions']
+        wanted = set(names)
+        selected = [row for row in raw if row['name'] in wanted]
+        if len(selected) != len(wanted):
+            raise ValueError('所选订阅已变更, 请返回菜单重新选择')
+        if not document['port_meter']['baselines']:
+            raise ValueError('缺少有效的 nft 计量基线, 复位已取消')
+        original_inputs = inputs(base, selected)
+        snapshot = meter.nft_json("list", "table", "inet", "clash_subs")
+        meter.account(document, snapshot, datetime.now().astimezone(), meter.boot_id(), selected=wanted, reset=True)
+        defaults = subs.read_defaults(base)
 
-    defaults = subs.read_defaults(base)
     defaults['stats_refresh_minutes'] = 0
-    state_path = Path(base, '.nft_state.yaml')
-    state = subs.load_yaml(state_path)
-    if not isinstance(state.get('counters'), dict):
-        raise ValueError('缺少有效的 nft 计量基线，复位已取消')
-    previous = state['counters']
-    counters = subs.nft_byte_counters(json.loads(stats.nft_dump_json()))
-    original = stats.current_disabled_set()
-    desired = original.copy()
     documents = []
-    today = date.today()
     for row in selected:
-        port = int(row['port'])
-        keys = (f'c-in-{port}', f'c-out-{port}')
-        if any(key not in counters or key not in previous for key in keys):
-            raise ValueError(f"{row['name']} 的端口计数或基线缺失，复位已取消")
-
-        # 先结清复位前尚未入账的字节，再把本期清零。内核计数继续累加。
-        usage = row['usage']
-        usage['total_bytes'] += sum(subs.nft_counter_delta(counters[key], previous[key]) for key in keys)
-        usage['period_bytes'] = 0
-        reset_day = int(row.get('reset_day', defaults['reset_day']))
-        usage['period_started'] = subs.expected_period_start(today, reset_day).isoformat()
-        usage['last_at'] = subs.now_iso()
-        previous.update({key: counters[key] for key in keys})
-        row['disabled'] = subs.subscription_expired(row)
-        if row['disabled']:
-            desired.add(port)
-        else:
-            desired.discard(port)
-
         candidate = subs._normalize_sub(row.copy(), defaults)
         load_external(base, candidate, defaults)
         documents.append(render_document(base, candidate, defaults))
 
-    documents.extend([(state_path, state), (subs.paths(base)['subs'], {'subscriptions': raw})])
-    publish_with_ports(base, documents, original, desired)
+    with meter.ledger_lock(base, coordinate_nft=True):
+        if inputs(base, selected) != original_inputs:
+            raise ValueError('生成期间订阅已变更, 请重新复位')
+        original = current_disabled_set()
+        desired = original.copy()
+        for row in selected:
+            if row['disabled']:
+                desired.add(row['port'])
+            else:
+                desired.discard(row['port'])
+        document['port_meter']['desired_ports'] = sorted(desired)
+        documents.append((subs.paths(base)['subs'], document))
+        publish_with_ports(base, documents, original, desired)
     print(f'已复位 {len(selected)} 条订阅的本期用量')
 
 
@@ -232,11 +223,10 @@ def main():
         base = str(args.base.resolve(strict=True))
         if not Path(base, 'subs.yaml').is_file():
             raise ValueError('订阅清单缺失')
-        with subscription_lock(base):
-            if args.command == 'expire-all':
-                set_expiry(base, args.date, args.apply)
-            else:
-                reset_usage(base, args.names)
+        if args.command == 'expire-all':
+            set_expiry(base, args.date, args.apply)
+        else:
+            reset_usage(base, args.names)
     except ValueError as exc:
         parser.exit(1, f'{exc}\n')
     except (OSError, subprocess.SubprocessError):

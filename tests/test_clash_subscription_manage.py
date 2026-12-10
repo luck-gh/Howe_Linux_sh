@@ -57,7 +57,7 @@ class SubscriptionManagementTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), old_content)
 
         with patch.object(manage, 'PRODUCTION_BASE', Path(self.base)), \
-                patch.object(manage.stats, 'current_disabled_set', return_value={13443}), \
+                patch.object(manage, 'current_disabled_set', return_value={13443}), \
                 patch.object(manage, 'change_ports') as ports, redirect_stdout(io.StringIO()):
             manage.set_expiry(self.base, self.future, True)
 
@@ -71,8 +71,9 @@ class SubscriptionManagementTests(unittest.TestCase):
     def snapshot(self, **overrides):
         counters = {'c-in-13443': 110, 'c-out-13443': 90, 'c-in-13444': 220, 'c-out-13444': 180}
         counters.update(overrides)
-        return json.dumps({'nftables': [{'counter': {'name': key, 'bytes': total}}
-                                        for key, total in counters.items()]})
+        return json.dumps({'nftables': [{'table': {'name': 'clash_subs', 'handle': 1}},
+                                        *({'counter': {'name': key, 'bytes': total, 'handle': index}}
+                                          for index, (key, total) in enumerate(counters.items(), 2))]})
 
     def test_usage_reset_settles_tail_and_only_counts_new_traffic_next_time(self):
         state_path = Path(self.base, '.nft_state.yaml')
@@ -83,8 +84,8 @@ class SubscriptionManagementTests(unittest.TestCase):
         manage.subs.write_subs(self.base, before)
         other_output = self.outputs[0].read_bytes()
         with patch.object(manage, 'PRODUCTION_BASE', Path(self.base)), \
-                patch.object(manage.stats, 'nft_dump_json', return_value=self.snapshot()), \
-                patch.object(manage.stats, 'current_disabled_set', return_value={13443, 13444}), \
+                patch.object(manage.meter, 'nft_json', return_value=json.loads(self.snapshot())), \
+                patch.object(manage, 'current_disabled_set', return_value={13443, 13444}), \
                 patch.object(manage, 'change_ports') as ports, redirect_stdout(io.StringIO()):
             manage.reset_usage(self.base, ['second', 'second'])
 
@@ -96,7 +97,9 @@ class SubscriptionManagementTests(unittest.TestCase):
         self.assertEqual(after[1]['usage']['period_started'], before[1]['usage']['period_started'])
         self.assertEqual(after[1]['expire'], before[1]['expire'])
         self.assertNotIn('流量用完', self.outputs[1].read_text(encoding='utf-8'))
-        self.assertEqual(manage.subs.load_yaml(state_path)['counters'],
+        self.assertEqual(manage.subs.load_yaml(state_path)['counters'], baseline)
+        committed = manage.subs.load_yaml(self.path)['port_meter']['baselines']
+        self.assertEqual({key: item['bytes'] for key, item in committed.items()},
                          {**baseline, 'c-in-13444': 220, 'c-out-13444': 180})
         ports.assert_called_once_with({13443, 13444}, {13443})
 
@@ -114,8 +117,8 @@ class SubscriptionManagementTests(unittest.TestCase):
         rows[1]['usage']['period_started'] = (self.today - timedelta(days=40)).isoformat()
         manage.subs.write_subs(self.base, rows)
         with patch.object(manage, 'PRODUCTION_BASE', Path(self.base)), \
-                patch.object(manage.stats, 'nft_dump_json', return_value=self.snapshot()), \
-                patch.object(manage.stats, 'current_disabled_set', return_value={13443, 13444}), \
+                patch.object(manage.meter, 'nft_json', return_value=json.loads(self.snapshot())), \
+                patch.object(manage, 'current_disabled_set', return_value={13443, 13444}), \
                 patch.object(manage, 'change_ports') as ports, redirect_stdout(io.StringIO()) as result:
             manage.reset_usage(self.base, ['first', 'second'])
         self.assertIn('已复位 2 条', result.getvalue())
@@ -129,7 +132,7 @@ class SubscriptionManagementTests(unittest.TestCase):
     def test_reset_missing_baseline_refuses_to_change_any_subscription(self):
         previous = self.path.read_bytes()
         with patch.object(manage, 'PRODUCTION_BASE', Path(self.base)), \
-                patch.object(manage.stats, 'nft_dump_json') as nft, \
+                patch.object(manage.meter, 'nft_json') as nft, \
                 self.assertRaisesRegex(ValueError, '缺少有效的 nft 计量基线'):
             manage.reset_usage(self.base, ['first'])
         nft.assert_not_called()
@@ -138,7 +141,7 @@ class SubscriptionManagementTests(unittest.TestCase):
     def test_publish_failure_restores_disabled_ports(self):
         old_content = self.path.read_bytes()
         with patch.object(manage, 'PRODUCTION_BASE', Path(self.base)), \
-                patch.object(manage.stats, 'current_disabled_set', return_value={13443}), \
+                patch.object(manage, 'current_disabled_set', return_value={13443}), \
                 patch.object(manage, 'change_ports') as ports, \
                 patch.object(manage.subs, 'publish_subscription_documents', side_effect=OSError), \
                 self.assertRaises(OSError):

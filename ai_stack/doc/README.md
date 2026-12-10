@@ -10,6 +10,7 @@
 显式 subscriptions: [] 是合法空列表. nodes.yaml/template.yaml 在浏览首屏时仅检查存在,
 不承诺已校验其内容. 不用内存缓存或旧画面掩盖错误.
 每次进入及返回列表均重新读取配置; 用量来自已有统计记录, 详情保留“统计更新于”, 不称为实时采集.
+
 首次安装、恢复以及用户主动选择 `[7] 同步配置` 仍走完整初始化/部署与证书校验路径;
 保存编辑后的统计、限额执行和配置更新流程不变. 仓库更新不再因浏览菜单自动覆盖已安装的 Python 脚本.
 
@@ -28,6 +29,24 @@ python3 tests/test_clash_menu.py --benchmark --shell /private/before-clash.sh --
 计时从进入管理函数到首个选择提示, 以及选择编辑到字段提示, 不计人工输入等待.
 分别记录 Python 调用、解释器/模块加载、YAML 读取和展示耗时; 不把模拟 systemctl 耗时视为生产服务延迟.
 HTTP 订阅端的 5 秒防抖不在菜单读取调用链中, 也不是进入页面必须等待的 5 秒.
+
+## 轻量计量、订阅生成和整机额度
+
+`clash-subs-stats.timer` 每 10 分钟触发原有 oneshot。它依次检查订阅与整机账本的计划到期时间，分别记录最后成功时间和错误。晚到或错过多轮时各补采一次，保留原计划时间网格。`bash howe.sh clash-meter --status` 查看调度和限额结果。限额显示「未生效」时，以现场回读重新确认。
+
+订阅账本把端口基线和入账字节一并写入 `subs.yaml`，首次使用旧数据时读取已有 `.nft_state.yaml`。账期交界且无法分配的差额计入总量和待校准项，人工停用独立于到期和超额。两方向防火墙均按 `disabled_ports` 执行，计量路径不运行 YAML 渲染、外购查询或节点探测。
+
+原订阅 HTTP 服务把定时和按需触发合并到一个串行生成线程。只有渲染进程使用 `nice +10`。捕获输入和发布时短暂持有计量锁，联网在锁之外。拉取先返回上次完整生成的 YAML，用量响应头读取当前订阅账本。生成或并发校验失败时保留上次文件。每日时间仍使用服务器时区和原设定。
+
+整机账本读取 `eth0` 的 RX/TX，与订阅计量独立。`bash howe.sh clash-host-meter status` 查看样本和待校准原因；`sample` 可在计划重启或账期交界补采。`calibrate` 要求同一时点的面板和网卡样本、额度字节与单位、计费方向、确切账期和时区。账期不明、跨期漏采或突然重启时保留可证实流量并标为待校准。只有 Howe 订阅的「VPS 节点」组首显示整机余额。
+
+上线入口为 `bash howe.sh clash-meter-release preview`。核对候选摘要，验证独立管理和备用线路并交付下列恢复命令后，才用 `apply` 启动保护期。保护期暂缓计量定时器，原订阅 HTTP 会短暂重启。试运行期间暂停手工设置订阅、手工入账和校准。大陆客户端、备用线路及原订阅均通过后使用 `accept`。需要手工恢复时，从独立控制台的 root shell 执行以下命令。
+
+```bash
+/usr/bin/python3 -B /var/lib/howe-clash-meter-release/rollback.py rollback
+```
+
+自动回退独立于 SSH。若服务器在保护期自行重启，通过控制台执行该恢复命令。`status` 可查保护期、备份和恢复点。
 
 ## 节点入口与 DNS
 
@@ -289,7 +308,9 @@ exit_ip_show_for_static: on     # [静态] 末尾 (IP)
 | 文件 | 职责 |
 |---|---|
 | `clash_subs.py` | 订阅 CRUD + 渲染 + nft 差分入账 + enforce 限流 |
-| `clash_subs_stats.py` | systemd timer 驱动的轮询执法流水线 |
+| `clash_subs_stats.py` | 同一个 systemd oneshot, 独立调度端口和整机计量 |
+| `clash_port_meter.py` | nft 端口基线、原子账本和限额回读 |
+| `clash_host_meter.py` | eth0 的原始计数、账期和面板校准 |
 | `clash_subs_serve.py` | HTTP 服务(127.0.0.1:13888),客户端拉取时触发防抖 stats |
 
 ## 菜单风格约定

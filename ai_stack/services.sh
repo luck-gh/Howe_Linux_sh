@@ -41,45 +41,46 @@ install_singbox() {
   log "sing-box $($SINGBOX_BIN version | awk '/sing-box/{print $2}')"
 }
 
-# 加载 nftables clash_subs 表（端口 counter + drop set）
-# 由 clash_subs.py nft-config 输出规则集
-# 幂等策略（避免清零 counter）：
-#   - table 不存在     → 直接 -f 加载
-#   - 端口集合未变化   → 不动 table，避免清零 counter；disabled_ports 由轮询/serve 增量维护
-#   - 端口集合有变化   → 把当前 counter 值快照写到 .nft_state.yaml 再 reload
-#     （让下次差分入账以「重置后的 0」为基准，不会把当前值整段误算成增量）
-setup_clash_nft() {
+# 只在端口拓扑变化时重建规则表, 事务前结算旧表仍可核实的尾差.
+setup_clash_nft() (
   $INST_SINGBOX || return 0
-  command -v nft &>/dev/null || { warn "nft 未安装，跳过流量统计"; return 1; }
+  command -v nft &>/dev/null || { warn "nft 未安装，无法同步限额"; return 1; }
   [[ -x "$(_clash_py)" ]] || return 1
+  exec 9>/run/clash_subs.lock || return 1
+  flock -x 9 || return 1
   local _rules
-  _rules=$(python3 "$(_clash_py)" --base "$(_clash_dir)" nft-config 2>/dev/null) || return 1
+  _rules=$(python3 "$(_clash_py)" --base "$(_clash_dir)" nft-config) || return 1
 
   # 解析期望端口集（来自 nft-config 输出的 c-in-<port> 计数器）
   local _want
-  _want=$(grep -oE 'c-in-[0-9]+' <<<"$_rules" | sed 's/^c-in-//' | sort -un | tr '\n' ' ')
+  _want=$(sed -n 's/^[[:space:]]*counter c-in-\([0-9][0-9]*\).*$/\1/p' <<<"$_rules" | sort -un | tr '\n' ' ')
 
-  if nft list table inet clash_subs &>/dev/null; then
+  local _tables
+  _tables=$(nft list tables) || return 1
+  if grep -Fxq 'table inet clash_subs' <<<"$_tables"; then
     # 当前已有 table → 比较端口集
     local _have
-    _have=$(nft list table inet clash_subs 2>/dev/null \
-            | grep -oE 'counter c-in-[0-9]+' \
-            | sed 's/^counter c-in-//' | sort -un | tr '\n' ' ')
+    local _table
+    _table=$(nft list table inet clash_subs) || return 1
+    _have=$(sed -n 's/^[[:space:]]*counter c-in-\([0-9][0-9]*\).*$/\1/p' <<<"$_table" | sort -un | tr '\n' ' ')
     if [[ "$_have" == "$_want" ]]; then
       # 端口集未变 → 跳过 reload，counter 保留
       return 0
     fi
-    # 端口集变了 → 在 reload 前把当前 counter 值同步进 .nft_state.yaml，
-    # 防止下次轮询差分把"重置前的高值"误判为增量入账
-    nft -j list table inet clash_subs 2>/dev/null \
-      | python3 "$(_clash_py)" --base "$(_clash_dir)" usage-from-nft --json - >/dev/null 2>&1 || true
+    local _snapshot _status=0
+    _snapshot=$(nft -a -j list table inet clash_subs) || return 1
+    python3 "$(_clash_py)" --base "$(_clash_dir)" usage-from-nft --json - <<<"$_snapshot" || _status=$?
+    if [[ "$_status" == 2 ]]; then
+      warn "旧计数存在缺口，已保存可核实部分，重建后须校准"
+    elif [[ "$_status" != 0 ]]; then
+      return "$_status"
+    fi
+    _rules=$(python3 "$(_clash_py)" --base "$(_clash_dir)" nft-config) || return 1
+    _rules=$'delete table inet clash_subs\n'"$_rules"
   fi
 
-  # 重建 table
-  nft delete table inet clash_subs 2>/dev/null || true
-  echo "$_rules" | nft -f - || { warn "nft 加载 clash_subs 失败"; return 1; }
-  return 0
-}
+  printf '%s\n' "$_rules" | nft -f - || { warn "nft 加载失败，限额未生效"; return 1; }
+)
 
 # 重写 sing-box config 并 restart + 同步 nftables（订阅增/删/改密码 / disabled 后调用）
 # 仅在 config 真的发生变化时才 restart sing-box（避免断开在线客户端连接）
@@ -89,7 +90,7 @@ reload_clash_subscription() {
   local _cfg=/etc/sing-box/config.json _old_hash=""
   [[ -f "$_cfg" ]] && _old_hash=$(sha256sum "$_cfg" | awk '{print $1}')
   write_singbox_config || return 1
-  setup_clash_nft || true
+  setup_clash_nft || return 1
   _sync_clash_ufw || true
   if systemctl is-active sing-box &>/dev/null; then
     local _new_hash=""
