@@ -3,7 +3,7 @@
 
 import argparse
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 import json
 import os
@@ -139,6 +139,12 @@ def _credit(account: dict, rx: int, tx: int, gap: str | None) -> None:
         account["calibration_required"] = gap
 
 
+def _estimate_deadline(reset_date: date) -> datetime:
+    """只知道日期时, 在最早进入该日期的民用时区午夜停用估算."""
+    earliest_zone = timezone(timedelta(hours=14))
+    return datetime.combine(reset_date, time.min, earliest_zone).astimezone(timezone.utc)
+
+
 def _allocate(record: dict, previous: dict, sample: dict, now: datetime) -> None:
     rx, tx, gap = _delta(previous, sample)
     period = record["period"]
@@ -148,6 +154,13 @@ def _allocate(record: dict, previous: dict, sample: dict, now: datetime) -> None
         return
 
     account = record["account"]
+    estimate_date = period.get("estimate_reset_date")
+    if estimate_date and now >= _estimate_deadline(date.fromisoformat(estimate_date)):
+        # 服务商重置时刻未知, 跨过保护时点之后不再向旧账期归集.
+        record["unallocated_rx_bytes"] += rx
+        record["unallocated_tx_bytes"] += tx
+        account["calibration_required"] = "reset_time_unconfirmed"
+        return
     boundary = _timestamp(period["end"]) if period["end"] else None
     if boundary is None or now < boundary:
         _credit(account, rx, tx, gap)
@@ -177,8 +190,12 @@ def _view(record: dict, now: datetime) -> dict:
     plan = record["plan"]
     period = record["period"]
     reason = account["calibration_required"]
-    if period and period["end"] and now >= _timestamp(period["end"]):
-        reason = "reset_due"
+    if period:
+        estimate_date = period.get("estimate_reset_date")
+        if estimate_date and now >= _estimate_deadline(date.fromisoformat(estimate_date)):
+            reason = "reset_time_unconfirmed"
+        elif period["end"] and now >= _timestamp(period["end"]):
+            reason = "reset_due"
 
     known_used = None
     if panel:
@@ -229,6 +246,9 @@ def balance_label(base: Path, now: datetime | None = None) -> str:
     unit = plan["unit"]
     percentage = Decimal(remaining) * 100 / plan["quota_bytes"]
     amount = Decimal(remaining) / UNITS[unit]
+    if result["period"].get("estimate_reset_date"):
+        as_of = _timestamp(result["sampled_at"]).strftime("%m-%d %H:%M UTC")
+        return f"[自建][整机] 剩余约:{percentage:.2f}% ({amount:.2f} {unit}) · 截至 {as_of}"
     return f"[自建][整机] 剩余:{percentage:.2f}% ({amount:.2f} {unit})"
 
 
@@ -251,13 +271,35 @@ def calibrate(base: Path, *, sampled_at: datetime, used_bytes: int, quota_bytes:
     elif direction != "both" or used_rx_bytes is not None or used_tx_bytes is not None:
         raise ValueError("双向合计计费只需要面板已用总字节数")
 
+    return _write_baseline(base, sampled_at, used_bytes, quota_bytes, unit, direction,
+                           {"start": period_start.isoformat(), "end": next_reset.isoformat(),
+                            "timezone": timezone_name}, used_rx_bytes, used_tx_bytes)
+
+
+def estimate(base: Path, *, sampled_at: datetime, used_bytes: int, quota_bytes: int, unit: str,
+             direction: str, reset_date: date) -> dict:
+    """根据双向套餐的同期用量、最新样本及已知重置日期估算本期余额."""
+    sampled_at = _utc(sampled_at)
+    _count(used_bytes)
+    if _count(quota_bytes) == 0 or unit not in UNITS:
+        raise ValueError("请提供有效的正整数总额度字节数及服务商显示单位")
+    if direction != "both":
+        raise ValueError("仅双向合计套餐支持按重置日期估算")
+    if sampled_at >= _estimate_deadline(reset_date):
+        raise ValueError("样本已进入重置时间待确认窗口")
+    return _write_baseline(base, sampled_at, used_bytes, quota_bytes, unit, direction,
+                           {"start": None, "end": None, "timezone": None,
+                            "estimate_reset_date": reset_date.isoformat()}, None, None)
+
+
+def _write_baseline(base: Path, sampled_at: datetime, used_bytes: int, quota_bytes: int, unit: str,
+                    direction: str, period: dict, used_rx_bytes: int | None, used_tx_bytes: int | None) -> dict:
     base = Path(base)
     with _writer(base):
         record = _read(base)
         if record["sample"] is None or _timestamp(record["sample"]["sampled_at"]) != sampled_at:
             raise ValueError("未找到同期最新样本, 请核对面板用量并重新采集 eth0")
-        record["period"] = {"start": period_start.isoformat(), "end": next_reset.isoformat(),
-                            "timezone": timezone_name}
+        record["period"] = period
         record["plan"] = {"quota_bytes": quota_bytes, "unit": unit, "direction": direction}
         record["account"] = _account(None, {"sampled_at": sampled_at.isoformat(), "used_bytes": used_bytes,
                                             "used_rx_bytes": used_rx_bytes, "used_tx_bytes": used_tx_bytes})
@@ -266,23 +308,26 @@ def calibrate(base: Path, *, sampled_at: datetime, used_bytes: int, quota_bytes:
 
 
 def main() -> int:
-    """提供整机状态、计划补采及同期面板校准三个管理命令."""
+    """提供整机状态、补采、同期面板校准及日期估算命令."""
     parser = argparse.ArgumentParser(description="eth0 整机流量账本")
     parser.add_argument("--base", required=True, type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status", help="查看余额、本次样本和待校准原因")
     commands.add_parser("sample", help="补采一次, 输出用于面板校准的 sampled_at")
-    config = commands.add_parser("calibrate", help="用与最新 eth0 样本同期的服务商面板用量校准")
-    config.add_argument("--sampled-at", required=True)
-    config.add_argument("--used-bytes", required=True, type=int)
-    config.add_argument("--quota-bytes", required=True, type=int)
-    config.add_argument("--unit", required=True, choices=UNITS)
-    config.add_argument("--direction", required=True, choices=("both", "max"))
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--sampled-at", required=True)
+    common.add_argument("--used-bytes", required=True, type=int)
+    common.add_argument("--quota-bytes", required=True, type=int)
+    common.add_argument("--unit", required=True, choices=UNITS)
+    common.add_argument("--direction", required=True, choices=("both", "max"))
+    config = commands.add_parser("calibrate", parents=[common], help="用与最新 eth0 样本同期的服务商面板用量校准")
     config.add_argument("--used-rx-bytes", type=int)
     config.add_argument("--used-tx-bytes", type=int)
     config.add_argument("--period-start", required=True)
     config.add_argument("--next-reset", required=True)
     config.add_argument("--timezone", required=True, help="服务商账期的 IANA 时区")
+    estimate_config = commands.add_parser("estimate", parents=[common], help="只有重置日期时估算本期双向余额")
+    estimate_config.add_argument("--reset-date", required=True, help="面板显示的下次重置日期 YYYY-MM-DD")
     args = parser.parse_args()
 
     try:
@@ -290,6 +335,10 @@ def main() -> int:
             result = status(args.base)
         elif args.command == "sample":
             result = settle(args.base)
+        elif args.command == "estimate":
+            result = estimate(args.base, sampled_at=_timestamp(args.sampled_at), used_bytes=args.used_bytes,
+                              quota_bytes=args.quota_bytes, unit=args.unit, direction=args.direction,
+                              reset_date=date.fromisoformat(args.reset_date))
         else:
             result = calibrate(args.base, sampled_at=_timestamp(args.sampled_at), used_bytes=args.used_bytes,
                                quota_bytes=args.quota_bytes, unit=args.unit, direction=args.direction,
