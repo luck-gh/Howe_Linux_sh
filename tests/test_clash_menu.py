@@ -305,7 +305,7 @@ _clash_query() {
     'list --brief') : ;;
     'list --names') printf 'synthetic-0\nsynthetic-1\n' ;;
     'pack-routes'|'pack-routes --name synthetic-1')
-      printf 'ai=static\nstreaming=speed\ndev=speed\nbanking=default\nsocial=default\nip=default\n' ;;
+      printf 'ai=static\nstreaming=speed\ndev=speed\nbanking=default\nsocial=default\nip=default\ndirect=direct\nwindows=direct\n' ;;
     *) return 97 ;;
   esac
 }
@@ -327,6 +327,8 @@ render_clash_subscription() { echo MUTATION_FORBIDDEN >> "$MENU_TRACE"; }
              'pack-routes', []),
             ('global', '_clash_menu_pack_routes', '1\n2\n3\n3\n2\n0\n',
              'pack-routes', ['pack-routes --set streaming default', 'pack-routes --set dev speed']),
+            ('direct_windows', '_clash_menu_pack_routes', '1\n7\n5\n8\n5\n0\n',
+             'pack-routes', ['pack-routes --set direct direct', 'pack-routes --set windows direct']),
             ('subscription', '_clash_menu_pack_routes', '3\n1\n1\n6\n4\n0\n',
              'pack-routes --name synthetic-1',
              ['pack-routes --name synthetic-1 --set ai static', 'pack-routes --name synthetic-1 --set ip inherit']),

@@ -1732,9 +1732,9 @@ _clash_menu_pack_routes() {
     _args+=(--name "$STATIC_TARGET")
   fi
 
-  local -a _packs=(ai streaming dev banking social ip)
-  local -a _labels=(AI 流媒体 '开发（GitHub）' 支付与金融 社交 'IP 检测')
-  local -A _labels_by_target=([static]="静态 IP" [speed]="高速" [default]="默认代理")
+  local -a _packs=(ai streaming dev banking social ip direct windows)
+  local -a _labels=(AI 流媒体 '开发（GitHub）' 支付与金融 社交 'IP 检测' 直连包 Windows包)
+  local -A _labels_by_target=([static]="静态 IP" [speed]="高速" [default]="默认代理" [direct]="直连")
   local _snapshot _pack _target _choice _index
   while true; do
     print_header "Clash 服务包分流 / $_scope"
@@ -1753,7 +1753,7 @@ _clash_menu_pack_routes() {
     read -erp "  选择服务包：" _choice || return
     case "$_choice" in
       0|q|Q|"") return ;;
-      [1-6]) _pack=${_packs[$((_choice-1))]} ;;
+      [1-8]) _pack=${_packs[$((_choice-1))]} ;;
       *) warn "无效编号"; continue ;;
     esac
 
@@ -1762,6 +1762,7 @@ _clash_menu_pack_routes() {
     echo -e "    ${W}[2]${N} 高速"
     echo -e "    ${W}[3]${N} 默认代理"
     [[ -n "$STATIC_TARGET" ]] && echo -e "    ${W}[4]${N} 继承全局默认"
+    echo -e "    ${W}[5]${N} 直连"
     echo -e "    ${DIM}[0 / 回车] 取消${N}"
     read -erp "  选择并保存目标：" _choice || return
     case "$_choice" in
@@ -1770,6 +1771,7 @@ _clash_menu_pack_routes() {
       1) _target=static ;;
       2) _target=speed ;;
       3) _target=default ;;
+      5) _target=direct ;;
       4)
         if [[ -z "$STATIC_TARGET" ]]; then
           warn "全局默认无可继承对象"
@@ -1817,7 +1819,7 @@ refresh_clash_subscription() {
     echo -e "    ${W}[7]${N} 同步配置（重渲染 yaml + 同步 Caddyfile / sing-box / nft，仅在变化时重启）"
     echo -e "    ${W}[8]${N} 静态 IP 资源管理（默认池 / 订阅池，host:port:user:password）"
     echo -e "    ${W}[9]${N} IP 检测（[自建]/[外购]/[静态] 节点名后缀质量分）"
-    echo -e "    ${W}[10]${N} 服务包分流（静态 IP / 高速 / 默认代理）"
+    echo -e "    ${W}[10]${N} 服务包分流（静态 IP / 高速 / 默认代理 / 直连）"
     echo -e "    ${W}[e]${N} 节点入口（稳定域名 / IP, 保留现有 SNI）"
     echo ""
     echo -e "    ${DIM}[0] 返回${N}"

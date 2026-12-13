@@ -148,6 +148,13 @@ python3 ai_stack/doc/clash_subs.py --base /path/to/candidate-clash render --all
 | AI (`ai`)、IP 查询 (`ip`) | 静态 IP (`static`) |
 | 流媒体 (`streaming`)、开发 (`dev`) | 高速 (`speed`) |
 | 金融 (`banking`)、社交 (`social`) | 默认代理 (`default`) |
+| 直连包 (`direct`)、Windows 包 (`windows`) | 直连 (`direct`) |
+
+直连包匹配豆包、DeepSeek、东方财富、天眼查和华住的确定域名后缀, 不改变 AI 或金融包。
+Windows 包只匹配联网探测、系统更新及 Microsoft Store 目录与下载端点; 不改变 Office 或微软账户的模板规则。
+直连包与 Windows 包若显式选「默认代理」则送到主代理组。
+Telegram 的域名与模板已有 IPv4/IPv6 网段随社交包选择; 默认或目标组不存在时保留模板分流。
+只为订阅生成客户端规则, 不把个人覆写、管理 IP 或本机 DNS 写进服务器配置。
 
 `defaults.yaml` 的 `defaults.pack_routes` 逐包覆盖内置默认, `subs.yaml` 各订阅的
 `pack_routes` 再逐包覆盖全局。订阅选择「继承全局默认」会移除该包的订阅级覆盖。
@@ -334,4 +341,13 @@ exit_ip_show_for_static: on     # [静态] 末尾 (IP)
 - 退出键: `[0 / 回车]` 返回上层 + `[q]` 退出整个订阅管理菜单 (复用 `_STATIC_QUIT` 模式,变量名按菜单命名)
 - 操作动作(非字段): 用字母编号区分字段编号 (例: `[c] 清空缓存`)
 - 字段编辑器或子选择器**不允许**用户输入字符串确认布尔值;布尔即 toggle
+
+
+### Windows 本机管理地址直连
+
+个人规则只留在客户端。PowerShell 示例 (每次执行时从已有 SSH 别名读取管理 HostName，域名则重新解析)：
+
+    powershell -NoProfile -File ai_stack/Update-ClashManagementDirect.ps1 -SshAlias vps-dama -OutputFile C:\path\to\management-direct.txt
+
+先加 `-Preview` 检查。把输出文件作为本机的 Mihomo `rule-providers` 条目，设 `type: file`、`behavior: classical`、`format: text` 和本机 `path`；在本机规则前部引用 `RULE-SET,management-direct,DIRECT`，不上传到订阅服务器。迁移后更新 SSH 管理地址或使用指向真实管理入口的 DNS-only 域名；不得用经 CDN 代理的域名替代 SSH 地址。可由本机刷新流程调用，脚本不安装计划任务也不重载客户端。无法解析时保留上次文件；不要指向已有个人覆写文件。
 

@@ -76,8 +76,19 @@ import yaml
 PACK_DEFAULTS = {
     "ai": "static", "ip": "static", "streaming": "speed",
     "dev": "speed", "banking": "default", "social": "default",
+    "direct": "direct", "windows": "direct",
 }
-PACK_GROUPS = {"static": "静态IP", "speed": "高速"}
+PACK_GROUPS = {"static": "静态IP", "speed": "高速", "direct": "DIRECT"}
+# 沿用现有模板的 Telegram 网段, 不将其他 IP 或地区规则卷入社交包.
+TELEGRAM_NETWORKS = (
+    "91.108.4.0/22", "91.108.8.0/21", "91.108.12.0/22", "91.108.16.0/22",
+    "91.108.56.0/22", "149.154.160.0/20", "2001:67c:4e8::/48",
+    "2001:b28:f23d::/48", "2001:b28:f23f::/48",
+)
+TELEGRAM_IP_RULES = tuple(
+    ("IP-CIDR6" if ":" in network else "IP-CIDR", network)
+    for network in TELEGRAM_NETWORKS
+)
 # 下载专用域名即使选择默认也显式指向主组, 先于模板的地域与通配规则.
 DEV_DOWNLOAD_DOMAINS = {
     "DOMAIN": ("registry.npmjs.org", "pypi.org", "files.pythonhosted.org", "download.pytorch.org",
@@ -104,7 +115,20 @@ PACK_DOMAINS = {
     "dev": {"DOMAIN-SUFFIX": ("github.com", "githubusercontent.com", "githubassets.com",
                               "ghcr.io", "github.dev")},
     "banking": {"DOMAIN-KEYWORD": ("paypal", "wise", "stripe")},
-    "social": {"DOMAIN-KEYWORD": ("twitter", "facebook", "instagram")},
+    "social": {
+        "DOMAIN-SUFFIX": ("telegram.org", "t.me", "telegram.me", "telegra.ph"),
+        "DOMAIN-KEYWORD": ("twitter", "facebook", "instagram"),
+    },
+    "direct": {
+        "DOMAIN-SUFFIX": ("doubao.com", "deepseek.com", "eastmoney.com",
+                          "tianyancha.com", "huazhu.com"),
+    },
+    "windows": {
+        "DOMAIN": ("storeedgefd.dsx.mp.microsoft.com",),
+        "DOMAIN-SUFFIX": ("msftconnecttest.com", "windowsupdate.com",
+                          "update.microsoft.com", "delivery.mp.microsoft.com",
+                          "displaycatalog.mp.microsoft.com"),
+    },
     "ip": {"DOMAIN-KEYWORD": ("ippure", "ipapi", "ipinfo", "myip", "ip.sb", "ipify",
                               "icanhazip", "ifconfig.me", "ipchaxun", "whatismyip")},
 }
@@ -518,7 +542,7 @@ def pack_settings(config):
     if not isinstance(routes, dict):
         raise SystemExit("pack_routes 必须是服务包到目标的映射")
     for pack, target in routes.items():
-        if pack not in PACK_DEFAULTS or target not in ("default", "speed", "static"):
+        if pack not in PACK_DEFAULTS or target not in ("default", *PACK_GROUPS):
             raise SystemExit("pack_routes 含有未知服务包或分流目标")
     return routes
 
@@ -530,7 +554,7 @@ def resolve_pack_routes(sub, defs):
 def apply_pack_rules(tpl, routes, custom, has_static):
     """将有效的具体域名、关键词插入原模板代理规则之前, 保留显式排除及原兜底."""
     primary = tpl["proxy-groups"][0]["name"]
-    available = {g["name"] for g in tpl["proxy-groups"]}
+    available = {g["name"] for g in tpl["proxy-groups"]} | {"DIRECT"}
     if not has_static:
         available.discard("静态IP")
     rules = []
@@ -539,6 +563,8 @@ def apply_pack_rules(tpl, routes, custom, has_static):
             rules.extend(f"DOMAIN-KEYWORD,{kw},静态IP" for kw in dict.fromkeys(custom))
         for pack, target in routes.items():
             group = PACK_GROUPS.get(target)
+            if pack in ("direct", "windows") and target == "default":
+                group = primary
             if pack == "dev":
                 download_target = group if group in available else primary
                 for domain in DEV_DOWNLOAD_DOMAINS.get(kind, ()):
@@ -546,15 +572,38 @@ def apply_pack_rules(tpl, routes, custom, has_static):
             if group in available:
                 for domain in PACK_DOMAINS[pack].get(kind, ()):
                     rules.append(f"{kind},{domain},{group}")
+    original = tpl.get("rules", [])
+    social_group = PACK_GROUPS.get(routes.get("social"))
+    # 仅在社交包有明确且可用的目标时迁移旧模板的 Telegram IP 规则.
+    # 覆盖同一网段的自定义目标保留原位置, 仍可优先生效.
+    if social_group in available:
+        legacy = {f"{kind},{net},{primary},no-resolve" for kind, net in TELEGRAM_IP_RULES}
+        retained = {tuple(part.strip() for part in rule.split(",")[:2])
+                    for rule in original
+                    if ",".join(part.strip() for part in rule.split(",")) not in legacy}
+        original = [rule for rule in original
+                    if ",".join(part.strip() for part in rule.split(",")) not in legacy]
+        rules.extend(f"{kind},{net},{social_group},no-resolve" for kind, net in TELEGRAM_IP_RULES
+                     if (kind, net) not in retained)
+    windows_target = routes.get("windows")
+    windows_group = primary if windows_target == "default" else PACK_GROUPS.get(windows_target)
+    windows_override = windows_group in available and windows_group != "DIRECT"
+    if windows_override:
+        # 只去掉模板中由 Windows 包接管的重复旧规则, 其余微软规则保留.
+        original = [rule for rule in original if rule != "DOMAIN-SUFFIX,windowsupdate.com,DIRECT"]
+    existing = {",".join(part.strip() for part in rule.split(",")) for rule in original}
+    rules = [rule for rule in dict.fromkeys(rules) if rule not in existing]
     if not rules:
+        tpl["rules"] = original
         return
 
-    original = tpl.get("rules", [])
     # 主组中已指定精确域名的站点例外保留在原处. 比如 Apple Store 应先于 apple.com 直连.
     domains = {rule.split(",")[1] for rule in rules}
     for index, rule in enumerate(original):
         parts = [part.strip() for part in rule.split(",")]
-        if parts[0] in ("MATCH", "GEOIP", "GEOSITE", "RULE-SET") or (
+        if (windows_override and parts == ["DOMAIN-SUFFIX", "microsoft.com", "DIRECT"]) or (
+            parts[0] in ("MATCH", "GEOIP", "GEOSITE", "RULE-SET")
+        ) or (
             parts[-1] == primary and parts[0].startswith("DOMAIN") and
             (parts[0] == "DOMAIN-KEYWORD" or any(
                 domain == parts[1] or domain.endswith("." + parts[1]) for domain in domains))
@@ -563,7 +612,7 @@ def apply_pack_rules(tpl, routes, custom, has_static):
     else:
         index = len(original)
 
-    tpl["rules"] = original[:index] + list(dict.fromkeys(rules)) + original[index:]
+    tpl["rules"] = original[:index] + rules + original[index:]
 
 
 def resolve_static_name_prefix(defs):
@@ -2267,8 +2316,8 @@ def cmd_pack_routes(args):
     settings_document = []
     if args.set:
         pack, target = args.set
-        if pack not in PACK_DEFAULTS or target not in ("default", "static", "speed", "inherit"):
-            raise SystemExit("未知服务包或目标; 目标可选 default/static/speed/inherit")
+        if pack not in PACK_DEFAULTS or target not in ("default", *PACK_GROUPS, "inherit"):
+            raise SystemExit("未知服务包或目标; 目标可选 default/static/speed/direct/inherit")
         if named is None:
             if target == "inherit":
                 raise SystemExit("全局服务包不能选择 inherit")

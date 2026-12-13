@@ -1,4 +1,4 @@
-"""通过 CLI 和生成的订阅验证六个服务包的分流."""
+"""通过 CLI 和生成的订阅验证服务包的分流."""
 
 import contextlib
 import importlib.util
@@ -83,6 +83,7 @@ class PackRoutesTests(unittest.TestCase):
         self.assertEqual(self.pack_routes(), {
             "ai": "static", "streaming": "speed", "dev": "speed",
             "banking": "default", "social": "default", "ip": "static",
+            "direct": "direct", "windows": "direct",
         })
         config = self.config()
         groups = {group["name"]: group["proxies"] for group in config["proxy-groups"]}
@@ -113,6 +114,76 @@ class PackRoutesTests(unittest.TestCase):
             with self.subTest(apply=attempt):
                 self.command("pack-routes", "--name", "sample", "--apply")
                 self.assertEqual(self.config()["proxy-groups"], config["proxy-groups"])
+
+    def test_new_direct_packs_render_precise_domains_once(self):
+        self.enable_static()
+        self.add()
+        self.command("render", "--all")
+        for _ in range(2):
+            config = self.config()
+            for host in ("www.doubao.com", "api.deepseek.com", "quote.eastmoney.com",
+                         "www.tianyancha.com", "www.huazhu.com", "www.msftconnecttest.com",
+                         "download.windowsupdate.com", "foo.update.microsoft.com",
+                         "foo.dl.delivery.mp.microsoft.com", "displaycatalog.mp.microsoft.com",
+                         "storeedgefd.dsx.mp.microsoft.com"):
+                self.assertEqual(self.domain_target(config, host, require_domain_rule=True), "DIRECT")
+            for host in ("notdeepseek.com", "deepseek.com.example.org", "notdoubao.com"):
+                self.assertEqual(self.domain_target(config, host), "代理")
+            self.assertEqual(self.domain_target(config, "api.openai.com"), "静态IP")
+            self.assertEqual(config["rules"].count("DOMAIN-SUFFIX,windowsupdate.com,DIRECT"), 1)
+            self.command("pack-routes", "--name", "sample", "--apply")
+
+    def test_windows_override_does_not_route_office_or_login(self):
+        self.add()
+        self.command("render", "--all")
+        self.command("pack-routes", "--name", "sample", "--set", "windows", "speed")
+        cfg = self.config()
+        for host in ("download.windowsupdate.com", "foo.dl.delivery.mp.microsoft.com",
+                     "storeedgefd.dsx.mp.microsoft.com"):
+            self.assertEqual(self.domain_target(cfg, host), "高速")
+        for host in ("www.office.com", "login.live.com", "www.microsoft.com",
+                     "www.microsoftonline.com"):
+            self.assertEqual(self.domain_target(cfg, host), "DIRECT")
+        self.command("pack-routes", "--name", "sample", "--set", "windows", "inherit")
+        self.assertEqual(self.domain_target(self.config(), "download.windowsupdate.com"), "DIRECT")
+
+    def test_telegram_domain_and_networks_follow_social_and_preserve_default(self):
+        self.add()
+        self.command("render", "--all")
+        originals = self.config()["rules"]
+        self.assertIn("IP-CIDR,149.154.160.0/20,代理,no-resolve", originals)
+        self.command("pack-routes", "--name", "sample", "--set", "social", "speed")
+        cfg = self.config()
+        self.assertEqual(self.domain_target(cfg, "api.telegram.org"), "高速")
+        self.assertEqual(self.domain_target(cfg, "t.me"), "高速")
+        for kind, net in clash.TELEGRAM_IP_RULES:
+            self.assertEqual([r for r in cfg["rules"] if r.startswith(f"{kind},{net},")],
+                             [f"{kind},{net},高速,no-resolve"])
+        self.command("pack-routes", "--name", "sample", "--set", "social", "inherit")
+        self.assertEqual(self.config()["rules"], originals)
+
+    def test_missing_speed_group_preserves_telegram_and_windows_default_paths(self):
+        self.add("--speed-group", "off")
+        self.command("render", "--all")
+        for pack in ("social", "windows"):
+            self.command("pack-routes", "--name", "sample", "--set", pack, "speed")
+        cfg = self.config()
+        self.assertIn("IP-CIDR,149.154.160.0/20,代理,no-resolve", cfg["rules"])
+        self.assertEqual(self.domain_target(cfg, "download.windowsupdate.com"), "DIRECT")
+        self.assertFalse(any(r.split(",")[-1] == "高速" or ",高速,no-resolve" in r for r in cfg["rules"]))
+
+    def test_telegram_special_ip_rule_is_not_overwritten(self):
+        path = self.base / "template.yaml"
+        template = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except_rule = "IP-CIDR,149.154.160.0/20,DIRECT,no-resolve"
+        template["rules"].insert(0, except_rule)
+        clash.dump_yaml(str(path), template)
+        self.add()
+        self.command("render", "--all")
+        self.command("pack-routes", "--name", "sample", "--set", "social", "speed")
+        cfg = self.config()
+        self.assertEqual([r for r in cfg["rules"] if r.startswith("IP-CIDR,149.154.160.0/20,")],
+                         [except_rule])
 
     def test_missing_static_exit_leaves_template_routes_in_effect(self):
         self.command("defaults", "--static-strategy", "on")
