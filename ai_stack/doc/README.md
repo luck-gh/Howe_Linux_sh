@@ -150,7 +150,7 @@ python3 ai_stack/doc/clash_subs.py --base /path/to/candidate-clash render --all
 | 金融 (`banking`)、社交 (`social`) | 默认代理 (`default`) |
 | 直连包 (`direct`)、Windows 包 (`windows`) | 直连 (`direct`) |
 
-直连包匹配豆包、DeepSeek、东方财富、天眼查和华住的确定域名后缀, 不改变 AI 或金融包。
+直连包匹配豆包、DeepSeek、东方财富、天眼查和华住的确定域名后缀 (华住官网为 hworld.com, 旧域 huazhu.com 会跳转), 不改变 AI 或金融包。
 Windows 包只匹配联网探测、系统更新及 Microsoft Store 目录与下载端点; 不改变 Office 或微软账户的模板规则。
 直连包与 Windows 包若显式选「默认代理」则送到主代理组。
 Telegram 的域名与模板已有 IPv4/IPv6 网段随社交包选择; 默认或目标组不存在时保留模板分流。

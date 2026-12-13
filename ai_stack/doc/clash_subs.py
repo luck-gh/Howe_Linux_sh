@@ -121,7 +121,7 @@ PACK_DOMAINS = {
     },
     "direct": {
         "DOMAIN-SUFFIX": ("doubao.com", "deepseek.com", "eastmoney.com",
-                          "tianyancha.com", "huazhu.com"),
+                          "tianyancha.com", "huazhu.com", "hworld.com"),
     },
     "windows": {
         "DOMAIN": ("storeedgefd.dsx.mp.microsoft.com",),

@@ -122,7 +122,7 @@ class PackRoutesTests(unittest.TestCase):
         for _ in range(2):
             config = self.config()
             for host in ("www.doubao.com", "api.deepseek.com", "quote.eastmoney.com",
-                         "www.tianyancha.com", "www.huazhu.com", "www.msftconnecttest.com",
+                         "www.tianyancha.com", "www.huazhu.com", "www.hworld.com", "www.msftconnecttest.com",
                          "download.windowsupdate.com", "foo.update.microsoft.com",
                          "foo.dl.delivery.mp.microsoft.com", "displaycatalog.mp.microsoft.com",
                          "storeedgefd.dsx.mp.microsoft.com"):
