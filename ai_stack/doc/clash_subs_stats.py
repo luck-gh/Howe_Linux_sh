@@ -96,7 +96,8 @@ def main():
         return 0
 
     # 互斥锁
-    lock_fd = os.open(LOCK_PATH, os.O_WRONLY | os.O_CREAT, 0o600)
+    lock_path = LOCK_PATH if os.path.realpath(args.base) == "/opt/ai-stack/clash" else os.path.join(args.base, ".stats.lock")
+    lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
     try:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -133,11 +134,15 @@ def main():
         #     节点跟 subs.yaml 的最新值保持一致（按需触发的拉取也能看到改动）
         rr = subprocess.run(["python3", args.clash_subs, "--base", args.base, "render", "--all"],
                             capture_output=True, text=True)
+        if rr.returncode:
+            print("订阅重生成失败, 请检查 SSH 入口与候选配置", file=sys.stderr)
         if args.verbose and rr.stdout.strip():
             print(rr.stdout, end="")
 
         # 5. 同步 disabled_ports（增量）
         added, removed = sync_disabled_ports(args.clash_subs, args.base)
+        if rr.returncode:
+            return rr.returncode
         if args.verbose and (added or removed):
             print(f"disabled_ports: +{sorted(added)} -{sorted(removed)}")
 

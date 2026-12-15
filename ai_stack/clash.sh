@@ -514,6 +514,12 @@ _clash_field_originals_from() {
 }
 
 
+# 订阅字段和分流范围统一按十进制编号, 拒绝越界或算术表达式.
+_clash_field_index() {
+  local _number=$1 _limit=$2
+  [[ $_number =~ ^[1-9][0-9]{0,5}$ ]] && (( _number <= _limit ))
+}
+
 # 用法：
 #   _values_var=收集结果的数组名（已在调用者声明 local -a，长度 = ${#_labels[@]}，初值空）
 #   _labels_var=字段提示数组（label 列）
@@ -567,7 +573,7 @@ _clash_field_loop() {
       _idx=$_cursor
     elif [[ "$_input" == "0" ]]; then
       break
-    elif [[ "$_input" =~ ^[1-9][0-9]*$ ]] && (( _input >= 1 && _input <= _n )); then
+    elif _clash_field_index "$_input" "$_n"; then
       _idx=$_input
     else
       warn "无效编号"
@@ -1016,7 +1022,7 @@ _static_pick_target() {
     q|Q) STATIC_TARGET=""; _STATIC_QUIT=1; return 1 ;;
     1) STATIC_TARGET=""; return 0 ;;
     *)
-      if [[ "$_in" =~ ^[0-9]+$ ]] && (( _in >= 2 && _in - 1 <= ${#_arr[@]} )); then
+      if _clash_field_index "$_in" "$(( ${#_arr[@]} + 1 ))"; then
         STATIC_TARGET="${_arr[$((_in-2))]}"
         return 0
       fi
@@ -1721,68 +1727,13 @@ _clash_menu_quality() {
   done
 }
 
-# 服务包只修改客户端分流, 由 pack-routes 保存并重渲染订阅.
+# 范围选择和只读查询沿用静态资源管理. 编辑不持锁, 统一保存时再检查版本.
 _clash_menu_pack_routes() {
   local STATIC_TARGET _STATIC_QUIT=0
   _static_pick_target || return
-  local _scope="全局默认"
-  local -a _args=(pack-routes)
-  if [[ -n "$STATIC_TARGET" ]]; then
-    _scope="订阅 $STATIC_TARGET"
-    _args+=(--name "$STATIC_TARGET")
-  fi
-
-  local -a _packs=(ai streaming dev banking social ip direct windows)
-  local -a _labels=(AI 流媒体 '开发（GitHub）' 支付与金融 社交 'IP 检测' 直连包 Windows包)
-  local -A _labels_by_target=([static]="静态 IP" [speed]="高速" [default]="默认代理" [direct]="直连")
-  local _snapshot _pack _target _choice _index
-  while true; do
-    print_header "Clash 服务包分流 / $_scope"
-    _snapshot=$(_clash_query "${_args[@]}") || return 1
-    local -A _routes=()
-    while IFS='=' read -r _pack _target; do
-      _routes[$_pack]=$_target
-    done <<< "$_snapshot"
-    echo "  当前生效目标"
-    for _index in "${!_packs[@]}"; do
-      _pack=${_packs[$_index]}
-      _target=${_routes[$_pack]}
-      printf '    %b[%d]%b %s  %s\n' "$W" "$((_index+1))" "$N" "${_labels[$_index]}" "${_labels_by_target[$_target]}"
-    done
-    echo -e "    ${DIM}[0 / 回车] 返回${N}"
-    read -erp "  选择服务包：" _choice || return
-    case "$_choice" in
-      0|q|Q|"") return ;;
-      [1-8]) _pack=${_packs[$((_choice-1))]} ;;
-      *) warn "无效编号"; continue ;;
-    esac
-
-    printf '\n  %s\n' "${_labels[$((_choice-1))]}"
-    echo -e "    ${W}[1]${N} 静态 IP"
-    echo -e "    ${W}[2]${N} 高速"
-    echo -e "    ${W}[3]${N} 默认代理"
-    [[ -n "$STATIC_TARGET" ]] && echo -e "    ${W}[4]${N} 继承全局默认"
-    echo -e "    ${W}[5]${N} 直连"
-    echo -e "    ${DIM}[0 / 回车] 取消${N}"
-    read -erp "  选择并保存目标：" _choice || return
-    case "$_choice" in
-      0|"") continue ;;
-      q|Q) return ;;
-      1) _target=static ;;
-      2) _target=speed ;;
-      3) _target=default ;;
-      5) _target=direct ;;
-      4)
-        if [[ -z "$STATIC_TARGET" ]]; then
-          warn "全局默认无可继承对象"
-          continue
-        fi
-        _target=inherit
-        ;;
-      *) warn "无效编号"; continue ;;
-    esac
-    python3 "$(_clash_py)" --base "$(_clash_dir)" "${_args[@]}" --set "$_pack" "$_target" || return 1
-  done
+  local -a _args=(--base "$(_clash_dir)")
+  [[ -z "$STATIC_TARGET" ]] || _args+=(--name "$STATIC_TARGET")
+  python3 -B "$_AI_STACK_DIR/clash_routes_menu.py" "${_args[@]}"
 }
 
 # 用户入口：菜单调用 → 订阅管理子菜单
@@ -1819,7 +1770,7 @@ refresh_clash_subscription() {
     echo -e "    ${W}[7]${N} 同步配置（重渲染 yaml + 同步 Caddyfile / sing-box / nft，仅在变化时重启）"
     echo -e "    ${W}[8]${N} 静态 IP 资源管理（默认池 / 订阅池，host:port:user:password）"
     echo -e "    ${W}[9]${N} IP 检测（[自建]/[外购]/[静态] 节点名后缀质量分）"
-    echo -e "    ${W}[10]${N} 服务包分流（静态 IP / 高速 / 默认代理 / 直连）"
+    echo -e "    ${W}[10]${N} 服务包分流（高速 / VPS 节点 / 默认 / 直连 / 静态 IP）"
     echo -e "    ${W}[e]${N} 节点入口（稳定域名 / IP, 保留现有 SNI）"
     echo ""
     echo -e "    ${DIM}[0] 返回${N}"

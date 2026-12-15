@@ -740,6 +740,23 @@ ai_agent_menu() {
 # 主入口（第一页面）
 # ═══════════════════════════════════════════════════════════════════
 main() {
+  if [[ "${1:-}" == "clash-ssh" ]]; then
+    shift
+    local base="$BASE_DIR/clash"
+    if [[ "${1:-}" == "--base" ]]; then
+      [[ -n "${2:-}" ]] || return 2
+      base=$2
+      shift 2
+    fi
+    refresh_current_ipv4 || return 1
+    # 已部署主机通过运行版本重生成, 不拿仓库副本替换本机计量实现.
+    local generator="$_AI_STACK_DIR/doc/clash_subs.py"
+    if [[ "$base" == "$BASE_DIR/clash" && -f "$base/clash_subs.py" ]]; then
+      generator="$base/clash_subs.py"
+    fi
+    python3 -B "$generator" --base "$base" ssh-direct "$@" --observed "$VPS_IP"
+    return $?
+  fi
   if [[ "${1:-}" == "claude-version" ]]; then
     shift
     claude_install_exact "$@"

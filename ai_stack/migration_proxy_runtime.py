@@ -247,6 +247,13 @@ def checked_meter_stage(stage, source, subscriptions, local):
     return receipt_raw, ledger, sidecar, meter.private_bytes(stage / 'clash-subs.nft', meter.LIMIT, private=True)
 
 
+def check_host_input(record):
+    from doc.clash_subs import ssh_path
+    path = Path(ssh_path(SUBS))
+    require(not path.is_symlink() and path.is_file() and sha256(path) == record.get('ssh_input_sha256'),
+            '目标管理入口与预演不一致, 请重新核验并生成候选')
+
+
 def prepare(candidate, package, meter_stage, source):
     private(candidate, directory=True)
     private(package.parent, directory=True)
@@ -258,6 +265,7 @@ def prepare(candidate, package, meter_stage, source):
     require(ports == PORTS, '候选端口不同于已确认的五个替换端口')
     local = json.loads((candidate / 'local-check.json').read_bytes())
     require(local['format'] == 1 and local['final_clash_metering'] is False, '候选不是已核验的目标预演')
+    check_host_input(local)
     units = validated_units(ONLINE)
     with tempfile.TemporaryDirectory(prefix='.proxy-runtime-', dir=BASE) as temp:
         scratch = Path(temp)
@@ -275,7 +283,12 @@ def prepare(candidate, package, meter_stage, source):
         for name in ('subs.yaml', '.nft_state.yaml'):
             (subscriptions / name).chmod(0o600)
         for script in ('clash_subs.py', 'clash_subs_stats.py', 'clash_subs_serve.py'):
-            shutil.copyfile(REPO / 'doc' / script, subscriptions / script)
+            source_script = REPO / 'doc' / script
+            for existing in (SUBS / script, subscriptions / script):
+                require(not existing.exists() or sha256(existing) == sha256(source_script),
+                        '迁移三脚本存在差异, 请先审阅并保留计量逻辑')
+            if not (subscriptions / script).exists():
+                shutil.copyfile(source_script, subscriptions / script)
             (subscriptions / script).chmod(0o700)
         tools = staging / 'tools'
         (tools / 'doc').mkdir(parents=True)
@@ -304,6 +317,7 @@ def prepare(candidate, package, meter_stage, source):
             'p=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)\n'
             'exec /usr/bin/python3 -B "$p/tools/migration_proxy_runtime.py" restore "$p"\n', encoding='utf-8')
         record = {'format': 1, 'machine': sha256(Path('/etc/machine-id')), 'baseline': old,
+                  'ssh_input_sha256': local['ssh_input_sha256'],
                   'candidate_subscriptions': tree_hash(subscriptions), 'candidate': str(candidate),
                   'ledger_sha256': ledger_hash(subscriptions), 'tools': tree_hash(tools),
                   'tls_files': tls_files, 'source_machine': source,
@@ -445,6 +459,7 @@ def apply(package, manifest, digest, approval_path):
     require(expiry.tzinfo is not None and 60 <= (expiry - datetime.now(timezone.utc)).total_seconds() <= 86400,
             '恢复期限须带时区且为未来 60 秒至 24 小时')
     require(not (package / 'state.json').exists() and baseline() == manifest['baseline'], '目标激活前的原状态发生变化')
+    check_host_input(manifest)
     meter_fresh(json.loads((package / 'meter.json').read_bytes()))
     cert_cache(package, manifest, approval)
     activate(package, digest, expiry, Path(approval['caddy_transaction']), approval['caddy_transaction_sha256'])

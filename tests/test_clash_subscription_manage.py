@@ -20,11 +20,12 @@ class SubscriptionManagementTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.base = directory.name
+        self.base = str(Path(directory.name, "clash"))
         self.today = date.today()
         self.future = (self.today + timedelta(days=30)).isoformat()
         self.command('node-endpoint', '--init', '--server', 'node.example.com')
         self.command('init')
+        self.command("ssh-direct", "--observed", "1.1.1.1", "--confirm", "1.1.1.1")
         self.command('defaults', '--exit-ip-show-enabled', 'off', '--quality-check-enabled', 'off')
         template = Path(self.base, 'template.yaml')
         template.write_bytes((ROOT / 'ai_stack/doc/vps.yaml').read_bytes())
@@ -48,6 +49,9 @@ class SubscriptionManagementTests(unittest.TestCase):
             self.assertEqual(manage.subs.HANDLERS[parsed.cmd](parsed) or 0, 0)
 
     def test_preview_is_read_only_and_expiry_preserves_usage(self):
+        data = manage.subs.load_yaml(self.path)
+        data["port_meter"] = {"sequence": 17}
+        manage.subs.dump_yaml(str(self.path), data)
         old_content = self.path.read_bytes()
         old_rows = manage.subs.read_subs(self.base)
         with redirect_stdout(io.StringIO()) as preview:
@@ -64,6 +68,7 @@ class SubscriptionManagementTests(unittest.TestCase):
         old_rows[0].update(expire=self.future, disabled=False)
         old_rows[1].update(expire=self.future, disabled=True)
         self.assertEqual(manage.subs.read_subs(self.base), old_rows)
+        self.assertEqual(manage.subs.load_yaml(self.path)["port_meter"], {"sequence": 17})
         self.assertIn(self.future, self.outputs[0].read_text(encoding='utf-8'))
         self.assertIn('流量用完', self.outputs[1].read_text(encoding='utf-8'))
         ports.assert_called_once_with({13443}, {13444})

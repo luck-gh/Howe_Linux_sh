@@ -44,12 +44,16 @@ def trigger_refresh(stats_py, base, clash_subs_py):
         if time.monotonic() - _last_refresh_ts < DEBOUNCE_SECONDS:
             return
         try:
-            subprocess.run(
+            result = subprocess.run(
                 ["python3", stats_py, "--base", base, "--clash-subs", clash_subs_py],
                 capture_output=True, timeout=20,
             )
-        except Exception as e:
-            sys.stderr.write(f"[serve] stats refresh failed: {e}\n")
+            if result.returncode:
+                sys.stderr.write("[serve] stats refresh failed, using previous snapshot\n")
+                return
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            sys.stderr.write(f"[serve] refresh failed ({type(exc).__name__})\n")
+            return
         _last_refresh_ts = time.monotonic()
     finally:
         _refresh_lock.release()
@@ -137,22 +141,28 @@ class Handler(BaseHTTPRequestHandler):
         # 2. 触发按需刷新（防抖；失败不阻断响应——还能用上次的快照）
         trigger_refresh(self.stats_py, self.base, self.clash_subs_py)
 
-        # 3. 重新读最新（refresh 可能更新了 usage / disabled）
-        sub = load_sub_by_token(self.base, token) or sub
-
-        userinfo = build_userinfo(sub)
-
-        # 4. 不再因 disabled 返回 410：客户端仍可下载 yaml；yaml 里渲染
-        #    超额 / 到期告警节点。真正断网由 nft disabled_ports drop 完成。
-
-        # 5. 流出 output/<token>/clash.yaml
+        # 超额和到期仍可下载带告警的订阅, 断网由 nft 执行.
         out_path = os.path.join(self.base, "output", token, "clash.yaml")
         try:
-            st = os.stat(out_path)
-            f = open(out_path, "rb")
+            # 与生成器的整批发布互斥. 打开旧快照后, 原子换名不会改变该文件描述符.
+            import fcntl
+            directory = os.open(self.base, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(directory, fcntl.LOCK_SH)
+                if os.path.lexists(os.path.join(self.base, ".clash-publish")):
+                    self._send_text(503, "subscription publication incomplete\n")
+                    return
+                sub = load_sub_by_token(self.base, token)
+                if not sub:
+                    self._send_text(404, "subscription not found\n")
+                    return
+                userinfo = build_userinfo(sub)
+                f = open(out_path, "rb")
+                st = os.fstat(f.fileno())
+            finally:
+                os.close(directory)
         except FileNotFoundError:
-            self._send_text(404, "rendered file missing\n",
-                            extra_headers={"Subscription-Userinfo": userinfo})
+            self._send_text(404, "rendered file missing\n")
             return
 
         try:

@@ -38,8 +38,9 @@ Clash 订阅管理 + 渲染工具
           [--external-url URL]
           [--external-name-prefix STR]
           [--base DIR]                         查看 / 修改默认值
+  ssh-direct --observed IPv4 [--check | --confirm IPv4 | --nat IPv4]  由 clash-ssh 调用
   render [--name NAME | --all] [--base DIR]    渲染订阅
-  pack-routes [--name NAME] [--set PACK TARGET | --apply] 查询或发布客户端服务包分流
+  pack-routes [--name NAME] [--set PACK TARGET | --apply | --save] 查询或发布客户端服务包分流
   caddy-blocks --host HOST [--base DIR]        输出 Caddy handle_path 块
   sing-box-inbounds --tls-cert F --tls-key F
           --server-name S [--base DIR]         输出 sing-box inbounds[] (多 anytls)
@@ -57,80 +58,103 @@ Clash 订阅管理 + 渲染工具
 import argparse
 import hashlib
 import ipaddress
+import json
+from itertools import groupby
 import os
 import re
 import secrets
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import ExitStack
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 import yaml
 
 
 # ─── 默认值 ────────────────────────────────────────────────────────
 PACK_DEFAULTS = {
-    "ai": "static", "ip": "static", "streaming": "speed",
-    "dev": "speed", "banking": "default", "social": "default",
-    "direct": "direct", "windows": "direct",
+    "ai": "static", "streaming": "speed", "dev": "speed", "banking": "default",
+    "ip": "static", "direct": "direct", "windows": "direct",
 }
-PACK_GROUPS = {"static": "静态IP", "speed": "高速", "direct": "DIRECT"}
-# 沿用现有模板的 Telegram 网段, 不将其他 IP 或地区规则卷入社交包.
+PACK_LABELS = {
+    "ai": "AI 服务", "streaming": "流媒体", "dev": "开发与下载", "banking": "支付与金融",
+    "ip": "IP 检测", "direct": "国内服务", "windows": "Windows",
+}
+CHANNELS = {"speed": "高速", "vps": "VPS 节点", "default": "默认", "direct": "直连", "static": "静态 IP"}
+PACK_GROUPS = {"static": "静态IP", "speed": "高速", "direct": "DIRECT", "vps": "VPS 节点"}
+RULE_TYPES = {"D": "DOMAIN", "S": "DOMAIN-SUFFIX", "K": "DOMAIN-KEYWORD",
+              "4": "IP-CIDR", "6": "IP-CIDR6"}
+# 保留模板的全部网段. 较具体的 /22 要先于包含它的 /21.
 TELEGRAM_NETWORKS = (
-    "91.108.4.0/22", "91.108.8.0/21", "91.108.12.0/22", "91.108.16.0/22",
-    "91.108.56.0/22", "149.154.160.0/20", "2001:67c:4e8::/48",
+    "91.108.4.0/22", "91.108.12.0/22", "91.108.16.0/22", "91.108.56.0/22",
+    "91.108.8.0/21", "149.154.160.0/20", "2001:67c:4e8::/48",
     "2001:b28:f23d::/48", "2001:b28:f23f::/48",
 )
 TELEGRAM_IP_RULES = tuple(
     ("IP-CIDR6" if ":" in network else "IP-CIDR", network)
     for network in TELEGRAM_NETWORKS
 )
-# 下载专用域名即使选择默认也显式指向主组, 先于模板的地域与通配规则.
-DEV_DOWNLOAD_DOMAINS = {
-    "DOMAIN": ("registry.npmjs.org", "pypi.org", "files.pythonhosted.org", "download.pytorch.org",
-               "cas-server.xethub.hf.co", "cas-server.xethub-eu.hf.co",
-               "transfer.xethub.hf.co", "transfer.xethub-eu.hf.co",
-               "cdn-lfs.hf.co", "cdn-lfs-us-1.hf.co", "cdn-lfs-eu-1.hf.co"),
-    "DOMAIN-SUFFIX": ("aws.cdn.hf.co", "us.gcp.cdn.hf.co"),
-}
-# 先匹配明确的域名和后缀, 再处理包内的宽泛关键词.
-PACK_DOMAINS = {
-    "ai": {
-        "DOMAIN": ("api.x.ai", "gemini.google.com", "aistudio.google.com",
-                   "generativelanguage.googleapis.com", "cloudcode-pa.googleapis.com",
-                   "daily-cloudcode-pa.googleapis.com"),
-        "DOMAIN-SUFFIX": ("oaistatic.com", "oaiusercontent.com", "grok.com", "antigravity.google"),
-        "DOMAIN-KEYWORD": ("openai", "anthropic", "claude", "chatgpt", "perplexity"),
-    },
-    "streaming": {
-        "DOMAIN": ("youtubei.googleapis.com", "youtube.googleapis.com"),
-        "DOMAIN-SUFFIX": ("youtube.com", "youtu.be", "youtube-nocookie.com", "ytimg.com",
-                          "googlevideo.com", "nflxvideo.net", "nflximg.net"),
-        "DOMAIN-KEYWORD": ("netflix", "disneyplus", "hulu", "primevideo", "spotify"),
-    },
-    "dev": {"DOMAIN-SUFFIX": ("github.com", "githubusercontent.com", "githubassets.com",
-                              "ghcr.io", "github.dev")},
-    "banking": {"DOMAIN-KEYWORD": ("paypal", "wise", "stripe")},
-    "social": {
-        "DOMAIN-SUFFIX": ("telegram.org", "t.me", "telegram.me", "telegra.ph"),
-        "DOMAIN-KEYWORD": ("twitter", "facebook", "instagram"),
-    },
-    "direct": {
-        "DOMAIN-SUFFIX": ("doubao.com", "deepseek.com", "eastmoney.com",
-                          "tianyancha.com", "huazhu.com", "hworld.com"),
-    },
-    "windows": {
-        "DOMAIN": ("storeedgefd.dsx.mp.microsoft.com",),
-        "DOMAIN-SUFFIX": ("msftconnecttest.com", "windowsupdate.com",
-                          "update.microsoft.com", "delivery.mp.microsoft.com",
-                          "displaycatalog.mp.microsoft.com"),
-    },
-    "ip": {"DOMAIN-KEYWORD": ("ippure", "ipapi", "ipinfo", "myip", "ip.sb", "ipify",
-                              "icanhazip", "ifconfig.me", "ipchaxun", "whatismyip")},
+PROVIDER_SUFFIXES = ("dmit.io", "bwh81.net", "bandwagonhost.com", "64clouds.com")
+PROVIDER_HOSTS = ("my.vultr.com", "cloud.digitalocean.com", "cloud.linode.com", "console.hetzner.com")
+LOCAL_NETWORKS = ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                  "::1/128", "fc00::/7", "fe80::/10")
+# 局域网发现只直连对应 UDP 组播与端口, 不放行整个组播地址空间.
+DISCOVERY_RULES = tuple(
+    f"AND,((NETWORK,udp),(DST-PORT,{port}),(IP-CIDR,{host}/32,no-resolve)),DIRECT"
+    for port, host in ((5353, "224.0.0.251"), (5355, "224.0.0.252"), (1900, "239.255.255.250"))
+)
+
+
+def suffixes(*domains):
+    return tuple("S " + domain for domain in domains)
+
+
+DOWNLOAD_RULES = (
+    "D registry.npmjs.org", "D pypi.org", "D files.pythonhosted.org", "D download.pytorch.org",
+    "D cas-server.xethub.hf.co", "D cas-server.xethub-eu.hf.co",
+    "D transfer.xethub.hf.co", "D transfer.xethub-eu.hf.co",
+    "D cdn-lfs.hf.co", "D cdn-lfs-us-1.hf.co", "D cdn-lfs-eu-1.hf.co",
+    "S aws.cdn.hf.co", "S us.gcp.cdn.hf.co",
+)
+PACK_RULES = {
+    "ai": (
+        "D api.x.ai", "D gemini.google.com", "D aistudio.google.com",
+        "D generativelanguage.googleapis.com", "D cloudcode-pa.googleapis.com",
+        "D daily-cloudcode-pa.googleapis.com",
+        *suffixes("openai.com", "oaistatic.com", "oaiusercontent.com", "chatgpt.com",
+                  "anthropic.com", "claude.ai", "claude.com", "perplexity.ai", "grok.com", "antigravity.google"),
+    ),
+    "streaming": (
+        "D youtubei.googleapis.com", "D youtube.googleapis.com",
+        *suffixes("youtube.com", "youtu.be", "youtube-nocookie.com", "ytimg.com", "googlevideo.com",
+                  "youtubekids.com", "youtubeembeddedplayer.googleapis.com",
+                  "netflix.com", "netflix.net", "nflxvideo.net", "nflximg.net", "nflximg.com",
+                  "nflxso.net", "nflxext.com", "disneyplus.com", "disney-plus.net", "hulu.com",
+                  "primevideo.com", "spotify.com", "scdn.co", "spotifycdn.com",
+                  "telegram.org", "t.me", "telegram.me", "telegra.ph", "telegram.dog", "telesco.pe",
+                  "tdesktop.com", "telegram-cdn.org", "cdn-telegram.org",
+                  "twitter.com", "x.com", "t.co", "twimg.com", "twitterinc.com",
+                  "facebook.com", "facebook.net", "fb.com", "fb.me", "fbcdn.net", "fbsbx.com",
+                  "messenger.com", "instagram.com", "cdninstagram.com", "ig.me"),
+        *(("6 " if ":" in network else "4 ") + network for network in TELEGRAM_NETWORKS),
+    ),
+    "dev": (*suffixes("github.com", "githubusercontent.com", "githubassets.com", "ghcr.io",
+                      "github.dev", "github.io", "githubapp.com"), *DOWNLOAD_RULES),
+    "banking": suffixes("paypal.com", "paypal.me", "paypalobjects.com", "wise.com",
+                        "transferwise.com", "stripe.com", "stripe.network", "stripeassets.com"),
+    "ip": suffixes("ippure.com", "ipapi.co", "ipapi.com", "ip-api.com", "ipinfo.io", "myip.com",
+                   "ip.sb", "ipify.org", "icanhazip.com", "ifconfig.me", "ipchaxun.com",
+                   "whatismyip.com", "whatismyipaddress.com"),
+    "direct": suffixes("doubao.com", "deepseek.com", "eastmoney.com", "eastmoneyfutures.com",
+                       "dfcfw.com", "tianyancha.com", "huazhu.com", "hworld.com"),
+    "windows": ("D storeedgefd.dsx.mp.microsoft.com",
+                *suffixes("msftconnecttest.com", "windowsupdate.com", "update.microsoft.com",
+                          "delivery.mp.microsoft.com", "displaycatalog.mp.microsoft.com")),
 }
 BUILTIN_DEFAULTS = {
     "traffic_gb": 100,
@@ -166,7 +190,8 @@ BUILTIN_DEFAULTS = {
     #       + 静态节点 + DIRECT）；rules 头部注入 DOMAIN-KEYWORD,xxx,静态IP
     #       关键词命中后由用户在该组里手选目标节点决定走 VPS / 外购 / 静态
     "static_strategy": "off",
-    "pack_routes": PACK_DEFAULTS,
+    "pack_routes": {},
+    "pack_rules": {},
     # on 模式下额外的 DOMAIN-KEYWORD 白名单
     "static_custom_keywords": [],
     # 静态 IP 子组节点显示前缀
@@ -537,12 +562,14 @@ def resolve_static_strategy(sub, defs):
 
 
 def pack_settings(config):
-    """读取外部 YAML 的逐包覆盖值, 缺键表示继承."""
+    """缺键表示继承. 旧社交包如有单独设置, 需先明确合并后的目标."""
     routes = config.get("pack_routes", {})
     if not isinstance(routes, dict):
         raise SystemExit("pack_routes 必须是服务包到目标的映射")
+    if "social" in routes:
+        raise SystemExit("检测到独立 social 渠道, 请先核对并合入 streaming, 原配置未修改")
     for pack, target in routes.items():
-        if pack not in PACK_DEFAULTS or target not in ("default", *PACK_GROUPS):
+        if pack not in PACK_DEFAULTS or not isinstance(target, str) or target not in CHANNELS:
             raise SystemExit("pack_routes 含有未知服务包或分流目标")
     return routes
 
@@ -551,68 +578,198 @@ def resolve_pack_routes(sub, defs):
     return {**PACK_DEFAULTS, **pack_settings(defs), **pack_settings(sub)}
 
 
-def apply_pack_rules(tpl, routes, custom, has_static):
-    """将有效的具体域名、关键词插入原模板代理规则之前, 保留显式排除及原兜底."""
+def parse_pack_rule(entry):
+    """只接受可表示单条 Mihomo 规则的输入, 禁止拼入目标、额外参数或控制符."""
+    if not isinstance(entry, str) or not entry.isascii() or not entry.isprintable():
+        raise ValueError("请输入单行 ASCII 规则")
+    items = entry.split()
+    if len(items) != 2 or items[0].upper() not in RULE_TYPES:
+        raise ValueError("规则格式为 D/S/K/4/6 加空格和值")
+    code, value = items[0].upper(), items[1].lower()
+    if code in ("4", "6"):
+        try:
+            network = ipaddress.ip_network(value, strict=True)
+        except ValueError:
+            raise ValueError("网段须为规范 CIDR, 请核对掩码和网络地址") from None
+        if "/" not in value or network.version != int(code) or not network.prefixlen:
+            raise ValueError("CIDR 地址族、前缀或掩码无效")
+        if any(network.overlaps(ipaddress.ip_network(net)) for net in LOCAL_NETWORKS):
+            raise ValueError("不能覆盖基础直连网段")
+        value = str(network)
+    elif code == "K":
+        if not re.fullmatch(r"[a-z0-9._-]{1,253}", value) or not re.search(r"[a-z0-9]", value):
+            raise ValueError("关键词只能包含字母、数字、点、下划线和连字符")
+    else:
+        labels = value.split(".")
+        if (len(value) > 253 or len(labels) < 2 or labels[-1].isdigit() or
+                any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                    for label in labels)):
+            raise ValueError("域名格式无效, 请去掉协议、路径和通配符")
+        if (value in PROVIDER_HOSTS or
+                any(value == s or value.endswith("." + s) for s in PROVIDER_SUFFIXES)):
+            raise ValueError("该域名已有固定直连规则")
+    return f"{code} {value}"
+
+
+def rule_settings(config):
+    rules = config.get("pack_rules", {})
+    if not isinstance(rules, dict) or any(
+            key not in PACK_RULES or not isinstance(rows, list) for key, rows in rules.items()):
+        raise SystemExit("pack_rules 必须按服务包保存规则列表")
+    return rules
+
+
+def resolve_pack_rules(sub, defs):
+    """每包独立继承. 空表为明确清空, 删除覆盖键才恢复继承."""
+    combined = {**PACK_RULES, **rule_settings(defs), **rule_settings(sub)}
+    result = {}
+    seen = {}
+    networks = []
+    for key, entries in combined.items():
+        result[key] = []
+        for raw in entries:
+            try:
+                item = parse_pack_rule(raw)
+            except ValueError as exc:
+                raise SystemExit(f"{PACK_LABELS[key]} 规则无效, {exc}") from None
+            if item in seen:
+                raise SystemExit(f"{PACK_LABELS[key]} 与 {PACK_LABELS[seen[item]]} 存在重复规则 {item}")
+            seen[item] = key
+            if item[0] in "46":
+                network = ipaddress.ip_network(item[2:])
+                for other, owner in networks:
+                    if owner != key and network.overlaps(other):
+                        raise SystemExit(f"{PACK_LABELS[key]} 与 {PACK_LABELS[owner]} 网段重叠")
+                networks.append((network, key))
+            result[key].append(item)
+    return result
+
+
+class _RuleLines(list):
+    """仅写 YAML 时插入分段注释, 客户端读取的仍是普通规则数组."""
+
+    def __init__(self):
+        super().__init__()
+        self.sections = {}
+
+    def section(self, header, rules):
+        if rules:
+            self.sections[len(self)] = header
+            self.extend(rules)
+
+
+def fixed_rules(address):
+    return [
+        f"IP-CIDR,{address}/32,DIRECT,no-resolve",
+        *(f"DOMAIN-SUFFIX,{value},DIRECT" for value in PROVIDER_SUFFIXES),
+        *(f"DOMAIN,{value},DIRECT" for value in PROVIDER_HOSTS),
+        *(f"IP-CIDR{'6' if ':' in net else ''},{net},DIRECT,no-resolve" for net in LOCAL_NETWORKS),
+        *DISCOVERY_RULES,
+    ]
+
+
+def template_parts(original, primary, fixed, use_template):
+    """只接管仓库模板内的已知旧规则. 其余自定义例外和兜底维持原优先级."""
+    if not isinstance(original, list) or not original or not all(isinstance(r, str) for r in original):
+        raise SystemExit("模板缺少有效规则列表")
+    legacy = set(fixed)
+    legacy.update(f"IP-CIDR,{net},DIRECT,no-resolve" for net in (
+        "17.0.0.0/8", "100.64.0.0/10", "198.18.0.0/16", "224.0.0.0/4"))
+    legacy.update(f"{kind},{net},{primary},no-resolve" for kind, net in TELEGRAM_IP_RULES)
+    legacy.update(f"DOMAIN-KEYWORD,{word},{primary}" for word in (
+        "telegram", "twitter", "facebook", "instagram", "youtube", "netflix", "spotify"))
+    # 默认或缺少出口时, 保留模板中原本明确指向主组的 AI / 开发规则及顺序.
+    for pack, words in (("ai", ("openai", "anthropic")), ("dev", ("github",))):
+        if pack not in use_template:
+            legacy.update(f"DOMAIN-KEYWORD,{word},{primary}" for word in words)
+    legacy.update(f"DOMAIN-SUFFIX,{domain},{primary}" for domain in (
+        "t.co", "x.com", "twimg.com", "fb.me", "fbcdn.net", "youtu.be", "ytimg.com", "googlevideo.com"))
+    legacy.add("DOMAIN-SUFFIX,windowsupdate.com,DIRECT")
+    first, tail = [], []
+    for rule in original:
+        parts = [p.strip() for p in rule.split(",")]
+        if ",".join(parts) in legacy:
+            continue
+        # 精确主机、明确拦截和手工 IP 例外优先. 保留其余模板相对顺序 (含 Apple).
+        if (parts[0] == "DOMAIN" or
+                (parts[0] in ("IP-CIDR", "IP-CIDR6") and len(parts) >= 3
+                 and (parts[1] in TELEGRAM_NETWORKS or parts[1].endswith(("/32", "/128")))) or
+                (not tail and (parts[0] in ("IP-CIDR", "IP-CIDR6") or
+                               parts[-1] == "REJECT" or parts[1:2] in (["local"], ["localhost"])))):
+            first.append(rule)
+        else:
+            tail.append(rule)
+    return first, tail
+
+
+def apply_pack_rules(tpl, sub, defs, has_static, address, with_speed):
+    """全量渲染和仅规则发布共用同一套输入和首条命中顺序."""
     primary = tpl["proxy-groups"][0]["name"]
     available = {g["name"] for g in tpl["proxy-groups"]} | {"DIRECT"}
     if not has_static:
         available.discard("静态IP")
-    rules = []
-    for kind in ("DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD"):
-        if kind == "DOMAIN-KEYWORD" and has_static:
-            rules.extend(f"DOMAIN-KEYWORD,{kw},静态IP" for kw in dict.fromkeys(custom))
-        for pack, target in routes.items():
-            group = PACK_GROUPS.get(target)
-            if pack in ("direct", "windows") and target == "default":
-                group = primary
-            if pack == "dev":
-                download_target = group if group in available else primary
-                for domain in DEV_DOWNLOAD_DOMAINS.get(kind, ()):
-                    rules.append(f"{kind},{domain},{download_target}")
-            if group in available:
-                for domain in PACK_DOMAINS[pack].get(kind, ()):
-                    rules.append(f"{kind},{domain},{group}")
-    original = tpl.get("rules", [])
-    social_group = PACK_GROUPS.get(routes.get("social"))
-    # 仅在社交包有明确且可用的目标时迁移旧模板的 Telegram IP 规则.
-    # 覆盖同一网段的自定义目标保留原位置, 仍可优先生效.
-    if social_group in available:
-        legacy = {f"{kind},{net},{primary},no-resolve" for kind, net in TELEGRAM_IP_RULES}
-        retained = {tuple(part.strip() for part in rule.split(",")[:2])
-                    for rule in original
-                    if ",".join(part.strip() for part in rule.split(",")) not in legacy}
-        original = [rule for rule in original
-                    if ",".join(part.strip() for part in rule.split(",")) not in legacy]
-        rules.extend(f"{kind},{net},{social_group},no-resolve" for kind, net in TELEGRAM_IP_RULES
-                     if (kind, net) not in retained)
-    windows_target = routes.get("windows")
-    windows_group = primary if windows_target == "default" else PACK_GROUPS.get(windows_target)
-    windows_override = windows_group in available and windows_group != "DIRECT"
-    if windows_override:
-        # 只去掉模板中由 Windows 包接管的重复旧规则, 其余微软规则保留.
-        original = [rule for rule in original if rule != "DOMAIN-SUFFIX,windowsupdate.com,DIRECT"]
-    existing = {",".join(part.strip() for part in rule.split(",")) for rule in original}
-    rules = [rule for rule in dict.fromkeys(rules) if rule not in existing]
-    if not rules:
-        tpl["rules"] = original
-        return
+    if not with_speed:
+        available.discard("高速")
+    routes = resolve_pack_routes(sub, defs)
+    entries = resolve_pack_rules(sub, defs)
+    fixed = fixed_rules(address)
+    use_template = {key for key, channel in routes.items() if PACK_GROUPS.get(channel) not in available}
+    first, tail = template_parts(tpl.get("rules"), primary, fixed, use_template)
+    reserved = {tuple(p.strip().lower() for p in r.split(",")[:2]) for r in first + tail}
+    rules = _RuleLines()
+    rules.section("固定直连 · 本机管理 / 服务商 / 本地网络", fixed)
+    rules.section("模板 · 优先例外", first)
+    scheduled = []
+    inherited = []
+    suffixes = {item[2:] for rows in entries.values() for item in rows if item.startswith("S ")}
+    for pack, items in entries.items():
+        channel = routes[pack]
+        selected = PACK_GROUPS.get(channel)
+        for item in items:
+            code, value = item.split()
+            kind = RULE_TYPES[code]
+            if (kind.lower(), value) in reserved:
+                continue
+            target = selected
+            if code in "46" and ipaddress.ip_address(address) in ipaddress.ip_network(value):
+                raise SystemExit("服务包网段与当前 SSH 管理地址冲突")
+            if target not in available:
+                # 默认沿用模板. 流媒体和下载有明确主组语义, 国内和 Windows 缺组仍直连.
+                if pack == "streaming" or (pack == "dev" and item in DOWNLOAD_RULES):
+                    target = primary
+                elif pack in ("direct", "windows"):
+                    target = primary if channel == "default" else "DIRECT"
+                else:
+                    if PACK_LABELS[pack] not in inherited:
+                        inherited.append(PACK_LABELS[pack])
+                    continue
+            line = f"{kind},{value},{target}" + (",no-resolve" if code in "46" else "")
+            # 精确主机先于后缀, 具体后缀先于上级, 关键词最后. 只在存在包含关系时分段.
+            rank = 0
+            if code == "S":
+                labels = value.split(".")
+                rank = sum(".".join(labels[i:]) in suffixes for i in range(1, len(labels)))
+            elif code in "46":
+                rank = ipaddress.ip_network(value).prefixlen
+            scheduled.append((code, rank, channel, pack, target, line))
 
-    # 主组中已指定精确域名的站点例外保留在原处. 比如 Apple Store 应先于 apple.com 直连.
-    domains = {rule.split(",")[1] for rule in rules}
-    for index, rule in enumerate(original):
-        parts = [part.strip() for part in rule.split(",")]
-        if (windows_override and parts == ["DOMAIN-SUFFIX", "microsoft.com", "DIRECT"]) or (
-            parts[0] in ("MATCH", "GEOIP", "GEOSITE", "RULE-SET")
-        ) or (
-            parts[-1] == primary and parts[0].startswith("DOMAIN") and
-            (parts[0] == "DOMAIN-KEYWORD" or any(
-                domain == parts[1] or domain.endswith("." + parts[1]) for domain in domains))
-        ):
-            break
-    else:
-        index = len(original)
+    def add_rows(codes):
+        rows = [row for row in scheduled if row[0] in codes]
+        rows.sort(key=lambda row: (-row[1] if row[0] in "S46" else 0,
+                                   list(CHANNELS).index(row[2]), list(PACK_LABELS).index(row[3])))
+        for (channel, pack, target), matches in groupby(rows, key=lambda row: row[2:5]):
+            rules.section(f"{CHANNELS[channel]} · {PACK_LABELS[pack]} → {target}", [row[5] for row in matches])
 
-    tpl["rules"] = original[:index] + rules + original[index:]
+    add_rows("D")
+    add_rows("S")
+    if has_static:
+        custom = sub.get("static_custom_keywords", defs["static_custom_keywords"])
+        rules.section("静态 IP · 自定义关键词",
+                      [f"DOMAIN-KEYWORD,{kw},静态IP" for kw in dict.fromkeys(custom)])
+    add_rows("K")
+    add_rows("46")
+    rules.section("模板 · " + ("、".join(inherited) + " 沿用原路由 / " if inherited else "") + "其余规则", tail)
+    tpl["rules"] = rules
 
 
 def resolve_static_name_prefix(defs):
@@ -905,7 +1062,7 @@ IP_QUALITY_NEG_TTL = 6 * 3600          # 失败负缓存 6 小时（避免限流
 _ip_quality_memo: dict = {}
 _scrape_quota_exhausted = False  # 配额耗尽后本进程内跳过网页爬取
 # render 路径"是否强制重新探测/评分"开关:
-# - False(默认): 由 render_one 按 stats_refresh_minutes 判断 prefer_cache
+# - False(默认): 由 build_subscription 按 stats_refresh_minutes 判断 prefer_cache
 # - True (cmd_render 收到 --refresh-quality 时设置): 全部走实时探测/拉取
 _REFRESH_QUALITY_FLAG = False
 # .ip_quality_cache.yaml 解析后的进程级内存副本(69KB YAML 反复 load 是热点)
@@ -1312,8 +1469,25 @@ def load_yaml(path, default=None):
 
 def dump_yaml(path, data):
     tmp = path + ".tmp"
+    rules = data.get("rules") if isinstance(data, dict) else None
     with open(tmp, "w", encoding="utf-8") as f:
-        yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False, default_flow_style=False, width=4096)
+        if isinstance(rules, _RuleLines):
+            # 分开序列化规则, 注释不进入客户端值, 不依赖整份文档的缩进或键顺序.
+            remaining = {key: value for key, value in data.items() if key != "rules"}
+            yaml.safe_dump(remaining, f, allow_unicode=True, sort_keys=False, width=4096)
+            f.write("rules:\n")
+            lines = yaml.safe_dump(list(rules), allow_unicode=True, width=4096).splitlines(keepends=True)
+            index = 0
+            for line in lines:
+                if line.startswith("- "):
+                    if index in rules.sections:
+                        f.write("  # " + rules.sections[index] + "\n")
+                    index += 1
+                f.write("  " + line)
+        else:
+            yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False, default_flow_style=False, width=4096)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
@@ -2042,6 +2216,7 @@ def update_pack_groups(config, routes, with_speed):
 
 
 def build_subscription(base, sub, defs):
+    address = read_ssh_address(base)
     p = paths(base)
     nodes = load_yaml(p["nodes"]).get("nodes", [])
     if sub.get("nodes"):
@@ -2239,8 +2414,9 @@ def build_subscription(base, sub, defs):
         }))
     if external_names:
         groups.append(_FlowMap({"name": "外购", "type": "select", "proxies": ["DIRECT"] + external_names}))
-    update_pack_groups(tpl, routes, speed_group_enabled(base, sub))
-    apply_pack_rules(tpl, routes, custom, bool(static_node_names))
+    with_speed = speed_group_enabled(base, sub)
+    update_pack_groups(tpl, routes, with_speed)
+    apply_pack_rules(tpl, sub, defs, bool(static_node_names), address, with_speed)
     extra_parts = []
     if external:
         extra_parts.append(f"外购 {len(external)}")
@@ -2257,22 +2433,104 @@ def output_path(base, sub):
     return os.path.join(paths(base)["output"], token, "clash.yaml")
 
 
-def render_one(base, sub):
-    tpl, summary = build_subscription(base, sub, read_defaults(base))
-    path = output_path(base, sub)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    dump_yaml(path, tpl)
-    print(f"rendered: {sub['name']} ({summary})")
+def ssh_path(base):
+    # 放在 clash/ 同级, 不随订阅归档、源机目录或 Git 代码迁移.
+    root = Path(base).resolve()
+    # 轻量计量版 serve 在运行目录下新建 .render-* 私有快照. 仅允许当前
+    # 生成器的直接子目录引用宿主登记, 不按目录名向上搜索或继承迁移源地址.
+    if root.name.startswith(".render-") and root.parent == Path(__file__).resolve().parent:
+        root = root.parent
+    return str(root) + ".ssh-ipv4.yaml"
 
 
-def publish_subscription_documents(base, documents):
+def public_ipv4(value):
+    try:
+        ip = ipaddress.IPv4Address(value)
+    except ipaddress.AddressValueError:
+        raise SystemExit("管理入口必须为公网 IPv4") from None
+    if str(ip) != value or not ip.is_global or ip.is_multicast or ip.is_reserved:
+        raise SystemExit("管理入口必须为公网单播 IPv4")
+    return value
+
+
+def read_ssh_address(base, observed=None):
+    path = ssh_path(base)
+    owner = path.removesuffix(".ssh-ipv4.yaml")
+    if os.path.lexists(os.path.join(owner, ".clash-publish")):
+        raise SystemExit("上次订阅发布未完成, 请核对备份并恢复完整快照")
+    if os.path.islink(path):
+        raise SystemExit("拒绝使用链接作为本机 SSH 输入")
+    try:
+        state = load_yaml(path)
+    except (OSError, yaml.YAMLError, UnicodeError):
+        raise SystemExit("本机 SSH 输入读取失败") from None
+    if not isinstance(state, dict) or type(state.get("nat")) is not bool:
+        raise SystemExit("缺少已核验的本机 SSH 入口, 请先执行 clash-ssh 确认")
+    address = public_ipv4(state.get("address"))
+    if observed is not None and public_ipv4(observed) != address and not state["nat"]:
+        raise SystemExit("公网发现与已确认入口不同, 请独立核对后重新确认")
+    return address
+
+
+def cmd_ssh_direct(args):
+    """仅确认过的入口可以替换本机输入. 旧订阅只重建规则, 无需联网探测节点."""
+    # 仅重生成不会安装脚本. 阻止旧运行脚本在下一次计量时把新规则刷掉.
+    for script in ("clash_subs.py", "clash_subs_stats.py", "clash_subs_serve.py"):
+        live = Path(args.base, script)
+        if live.exists() and live.read_bytes() != Path(__file__).with_name(script).read_bytes():
+            raise SystemExit("运行脚本与候选不同, 请先审阅三脚本差异并保留计量逻辑")
+    observed = public_ipv4(args.observed)
+    state = []
+    if args.confirm is not None or args.nat is not None:
+        address = public_ipv4(args.confirm or args.nat)
+        if args.confirm and address != observed:
+            raise SystemExit("公网发现与确认地址不符, NAT 映射须独立核验")
+        path = ssh_path(args.base)
+        if os.path.islink(path):
+            raise SystemExit("本机 SSH 输入不能是链接")
+        state.append((path, {"address": address, "nat": bool(args.nat)}))
+    else:
+        address = read_ssh_address(args.base, observed)
+    if args.check:
+        print("SSH_INPUT_OK")
+        return 0
+    subs = read_subs(args.base)
+    if not subs and any(Path(paths(args.base)["output"]).glob("*/clash.yaml")):
+        raise SystemExit("有已发布文件但缺少订阅登记, 拒绝仅更新入口")
+    documents = rules_documents(args.base, subs, read_defaults(args.base), address)
+    publish_subscription_documents(args.base, documents + state, address)
+    print(f"SSH_DIRECT_OK subscriptions={len(documents)}")
+    return 0
+
+
+def publish_subscription_documents(base, documents, address):
     """先生成全部候选文件, 再逐项原子替换; 替换失败时恢复已发布项."""
-    with tempfile.TemporaryDirectory(prefix=".pack-routes-", dir=base) as work:
+    # 若进程被强杀或回退本身失败, 保留旧文件和清单, 禁止误发混合快照.
+    work = os.path.join(base, ".clash-publish")
+    os.mkdir(work, mode=0o700)
+    undo = ExitStack()
+    try:
+        if len({dest for dest, _ in documents}) != len(documents):
+            raise SystemExit("候选发布路径重复")
         prepared = []
         for index, (dest, document) in enumerate(documents):
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             candidate = os.path.join(work, f"{index}.new")
             dump_yaml(candidate, document)
+            os.chmod(candidate, 0o600)
+            if load_yaml(candidate) != document:
+                raise OSError("候选 YAML 回读不一致")
+            if os.path.basename(dest) == "clash.yaml":
+                direct = f"IP-CIDR,{address}/32,DIRECT,no-resolve"
+                rules = document["rules"]
+                if rules[0] != direct or rules.count(direct) != 1:
+                    raise OSError("候选 SSH 直连规则校验失败")
+                if not rules[-1].startswith("MATCH,"):
+                    raise OSError("候选规则缺少末尾 MATCH")
+                groups = {g["name"] for g in document["proxy-groups"]}
+                names = {p["name"] for p in document["proxies"]} | groups | {"DIRECT", "REJECT"}
+                if any(n not in names for g in document["proxy-groups"] for n in g.get("proxies", [])):
+                    raise OSError("候选选择组引用无效")
             backup = None
             if os.path.exists(dest):
                 backup = os.path.join(work, f"{index}.old")
@@ -2281,20 +2539,23 @@ def publish_subscription_documents(base, documents):
                 metadata = os.stat(dest)
                 if hasattr(os, "chown"):
                     os.chown(candidate, metadata.st_uid, metadata.st_gid)
-                os.chmod(candidate, metadata.st_mode)
+                if dest != ssh_path(base):
+                    os.chmod(candidate, metadata.st_mode)
             prepared.append((dest, candidate, backup))
-        completed = []
-        try:
-            for dest, candidate, backup in prepared:
-                os.replace(candidate, dest)
-                completed.append((dest, backup))
-        except OSError:
-            for dest, backup in reversed(completed):
-                if backup is None:
-                    os.unlink(dest)
-                else:
-                    os.replace(backup, dest)
-            raise
+        dump_yaml(os.path.join(work, "destinations.yaml"),
+                  [os.path.relpath(dest, base) for dest, _, _ in prepared])
+        for (dest, candidate, backup), (_, expected) in zip(prepared, documents):
+            os.replace(candidate, dest)
+            if backup is None:
+                undo.callback(os.unlink, dest)
+            else:
+                undo.callback(os.replace, backup, dest)
+            if load_yaml(dest) != expected:
+                raise OSError("发布回读不一致")
+        undo.pop_all()
+    finally:
+        undo.close()
+        shutil.rmtree(work)
 
 
 def has_static_group(sub, defs):
@@ -2302,94 +2563,139 @@ def has_static_group(sub, defs):
             and bool(resolve_static_proxies(sub, defs)) and bool(sub.get("static_passwords")))
 
 
-def cmd_pack_routes(args):
-    """查询逐包目标或保存一次修改, 只重新渲染受影响的客户端配置."""
-    base = args.base
-    defs = read_defaults(base)
-    subs = read_subs(base)
+def rules_documents(base, subs, defs, address):
+    """只从模板重建 rules. 选择组、节点、DNS 及计量元数据都沿用已发布内容."""
+    template = load_yaml(paths(base)["template"])
+    if subs and not isinstance(template.get("rules"), list):
+        raise SystemExit("template.yaml 缺少规则列表")
+    documents = []
+    for sub in subs:
+        dest = output_path(base, sub)
+        config = load_yaml(dest)
+        if not config.get("proxy-groups") or not config.get("proxies"):
+            raise SystemExit("订阅缺少已发布节点或选择组, 请先完成正常渲染")
+        config["proxies"] = [_FlowMap(proxy) for proxy in config["proxies"]]
+        config["proxy-groups"] = [_FlowMap(group) for group in config["proxy-groups"]]
+        config["rules"] = template["rules"]
+        apply_pack_rules(config, sub, defs, has_static_group(sub, defs), address,
+                         speed_group_enabled(base, sub, config))
+        documents.append((dest, config))
+    return documents
+
+
+def route_view(base, defs, named):
+    """只选取编辑需要的字段. 计量刷新不会导致误判冲突, 不向菜单传递凭据."""
+    current = defs if named is None else named
+    parent = {} if named is None else defs
+    unavailable = []
+    if named is not None:
+        cfg = load_yaml(output_path(base, named))
+        groups = {group["name"] for group in cfg.get("proxy-groups", ())}
+        if not has_static_group(named, defs) or "静态IP" not in groups:
+            unavailable.append("static")
+        if not speed_group_enabled(base, named, cfg) or "高速" not in groups:
+            unavailable.append("speed")
+        if "VPS 节点" not in groups:
+            unavailable.append("vps")
+    view = {
+        "pack_routes": pack_settings(current), "pack_rules": rule_settings(current),
+        "parent_routes": resolve_pack_routes({}, parent), "parent_rules": resolve_pack_rules({}, parent),
+        "unavailable": unavailable,
+    }
+    raw = json.dumps([view, current.get("token")], sort_keys=True, ensure_ascii=True)
+    view["revision"] = hashlib.sha256(raw.encode("ascii")).hexdigest()
+    return view
+
+
+def route_scope(base, name):
+    defs, subs = read_defaults(base), read_subs(base)
     named = None
-    if args.name is not None:
-        named = find_sub(subs, args.name)
+    if name is not None:
+        named = find_sub(subs, name)
         if named is None:
-            raise SystemExit(f"未找到订阅: {args.name}")
+            raise SystemExit("未找到订阅")
+    return defs, subs, named
+
+
+def read_edits(view):
+    try:
+        edit = json.load(sys.stdin)
+    except json.JSONDecodeError:
+        raise SystemExit("保存数据必须是 JSON") from None
+    if not isinstance(edit, dict) or set(edit) != {"revision", "pack_routes", "pack_rules"}:
+        raise SystemExit("保存字段不完整")
+    if view["revision"] != edit["revision"]:
+        raise SystemExit("分流配置或出口组已变化, 请退出并重新打开菜单")
+    for key, value in pack_settings(edit).items():
+        if value in view["unavailable"] and value != view["pack_routes"].get(key):
+            raise SystemExit("该订阅缺少所选出口组")
+    rule_settings(edit)
+    return edit
+
+
+def cmd_pack_routes(args):
+    """菜单统一保存与 CLI 单项设置共用一次校验、一次发布."""
+    base = args.base
+    defs, subs, named = route_scope(base, args.name)
+    view = route_view(base, defs, named)
     affected = [named] if named is not None else subs
-    settings_document = []
-    if args.set:
-        pack, target = args.set
-        if pack not in PACK_DEFAULTS or target not in ("default", *PACK_GROUPS, "inherit"):
-            raise SystemExit("未知服务包或目标; 目标可选 default/static/speed/direct/inherit")
-        if named is None:
+    settings = []
+    if args.set or args.save:
+        if args.set:
+            pack, target = args.set
+            if pack not in PACK_DEFAULTS or target not in (*CHANNELS, "inherit"):
+                raise SystemExit("未知服务包或目标")
+            edit = {"pack_routes": dict(view["pack_routes"]), "pack_rules": view["pack_rules"]}
             if target == "inherit":
-                raise SystemExit("全局服务包不能选择 inherit")
-            config_path = paths(base)["defaults"]
-            settings = _read_config_section(config_path, "defaults", dict)
-            settings.pop("static_service_packs", None)
-            config_document = {"defaults": settings}
-            affected = [s for s in subs if pack not in pack_settings(s)]
+                edit["pack_routes"].pop(pack, None)
+            else:
+                edit["pack_routes"][pack] = target
         else:
-            settings = named
-            config_path = paths(base)["subs"]
-            config_document = {"subscriptions": subs}
-            affected = [named]
-        overrides = dict(pack_settings(settings))
-        if target == "inherit":
-            overrides.pop(pack, None)
-        else:
-            overrides[pack] = target
-        settings["pack_routes"] = overrides
+            edit = read_edits(view)
         if named is None:
-            defs["pack_routes"] = overrides
-        settings_document.append((config_path, config_document))
+            path = paths(base)["defaults"]
+            doc = load_yaml(path, {"defaults": {}})
+            dest = doc["defaults"]
+        else:
+            path = paths(base)["subs"]
+            doc = load_yaml(path)
+            doc["subscriptions"] = subs
+            dest = named
+        for key in ("pack_routes", "pack_rules"):
+            if edit[key]:
+                dest[key] = edit[key]
+            else:
+                dest.pop(key, None)
+        if named is None:
+            defs.update({key: edit[key] for key in ("pack_routes", "pack_rules")})
+            resolve_pack_rules({}, defs)
+        settings.append((path, doc))
 
-    if args.set or args.apply:
-        documents = []
-        template = load_yaml(paths(base)["template"])
-        if affected and not isinstance(template.get("rules"), list):
-            raise SystemExit("template.yaml 缺少规则列表")
-        if any(group.get("name") == "高速" for group in template.get("proxy-groups", ())):
-            raise SystemExit("模板已有同名的高速组, 请核对自定义模板")
-        destinations = set()
-        for sub in affected:
-            dest = output_path(base, sub)
-            if dest in destinations:
-                raise SystemExit("多个订阅指向同一份客户端配置")
-            destinations.add(dest)
-            config = load_yaml(dest)
-            if not config.get("proxy-groups") or not config.get("proxies"):
-                raise SystemExit(f"订阅 {sub['name']} 缺少已生成的节点或选择组, 请先使用正常渲染入口")
-            config["proxies"] = [_FlowMap(proxy) for proxy in config["proxies"]]
-            config["proxy-groups"] = [_FlowMap(group) for group in config["proxy-groups"]]
-            routes = resolve_pack_routes(sub, defs)
-            with_speed = speed_group_enabled(base, sub, config)
-            available = update_pack_groups(config, routes, with_speed) and has_static_group(sub, defs)
-            config["rules"] = template["rules"]
-            custom = sub.get("static_custom_keywords", defs["static_custom_keywords"])
-            apply_pack_rules(config, routes, custom, available)
-            documents.append((dest, config))
-        publish_subscription_documents(base, documents + settings_document)
-
+    if args.set or args.save or args.apply:
+        address = read_ssh_address(base)
+        documents = rules_documents(base, affected, defs, address)
+        publish_subscription_documents(base, documents + settings, address)
+    if args.save:
+        print(route_view(base, defs, named)["revision"])
+        return 0
     routes = resolve_pack_routes(named or {}, defs)
     for pack, target in routes.items():
         print(f"{pack}={target}")
-    if named is not None:
-        rendered = load_yaml(output_path(base, named))
-        available = has_static_group(named, defs) and any(
-            g["name"] == "静态IP" for g in rendered.get("proxy-groups", ())
-        )
-        inactive = [p for p, target in routes.items() if target == "static"]
-        if inactive and not available:
-            print(f"静态IP 组不可用, {', '.join(inactive)} 未生效, 沿用原规则", file=sys.stderr)
+    for target in view["unavailable"]:
+        inactive = [p for p, value in routes.items() if value == target]
+        if inactive:
+            print(f"{PACK_GROUPS[target]} 组不可用, {', '.join(inactive)} 沿用可用路由", file=sys.stderr)
     return 0
 
 
 def cmd_render(args):
     global _REFRESH_QUALITY_FLAG
     _REFRESH_QUALITY_FLAG = bool(getattr(args, "refresh_quality", False))
+    address = read_ssh_address(args.base, args.observed)
     subs = read_subs_normalized(args.base)
     if not subs:
         print("(无订阅可渲染)")
         return 0
-    write_subs(args.base, subs)  # 把 normalize 补的字段持久化
     if args.all:
         targets = subs
     elif args.name:
@@ -2400,8 +2706,16 @@ def cmd_render(args):
         targets = [s]
     else:
         targets = subs
-    for s in targets:
-        render_one(args.base, s)
+    defs = read_defaults(args.base)
+    documents = []
+    for row in targets:
+        document, _ = build_subscription(args.base, row, defs)
+        documents.append((output_path(args.base, row), document))
+    ledger = load_yaml(paths(args.base)["subs"])
+    ledger["subscriptions"] = subs
+    documents.append((paths(args.base)["subs"], ledger))
+    publish_subscription_documents(args.base, documents, address)
+    print(f"rendered: {len(targets)}")
     return 0
 
 
@@ -2882,8 +3196,9 @@ def build_parser():
     packs = sub.add_parser("pack-routes", help="查询或设置服务包分流, 保存时生成受影响的客户端订阅")
     packs.add_argument("--name", help="订阅名称, 省略表示全局默认")
     pack_action = packs.add_mutually_exclusive_group()
+    pack_action.add_argument("--save", action="store_true", help="从标准输入读取菜单整批修改")
     pack_action.add_argument("--set", nargs=2, metavar=("PACK", "TARGET"),
-                             help="包目标 default/static/speed, 单订阅还可设为 inherit")
+                             help="包目标 speed/vps/default/direct/static 或 inherit")
     pack_action.add_argument("--apply", action="store_true", help="仅更新已有订阅的客户端服务包分流")
 
     dns = sub.add_parser("dns-routing", help="显式采用仓库代理 DNS 路径, 保留已有访问规则")
@@ -3007,7 +3322,14 @@ def build_parser():
     d.add_argument("--ip-quality-cache-hours", dest="ip_quality_cache_hours", type=int,
                    help="IP 质量缓存有效期（小时）")
 
+    ssh = sub.add_parser("ssh-direct", help="独立确认本机管理入口并仅重生成规则")
+    ssh.add_argument("--observed", required=True)
+    choice = ssh.add_mutually_exclusive_group()
+    choice.add_argument("--confirm", type=public_ipv4)
+    choice.add_argument("--nat", type=public_ipv4)
+    choice.add_argument("--check", action="store_true")
     rd = sub.add_parser("render")
+    rd.add_argument("--observed")
     g = rd.add_mutually_exclusive_group()
     g.add_argument("--name")
     g.add_argument("--all", action="store_true")
@@ -3064,6 +3386,7 @@ def build_parser():
 
 HANDLERS = {
     "init": cmd_init,
+    "ssh-direct": cmd_ssh_direct,
     "pack-routes": cmd_pack_routes,
     "node-endpoint": cmd_node_endpoint,
     "dns-routing": cmd_dns_routing,
@@ -3097,21 +3420,28 @@ def main():
     args = build_parser().parse_args()
     # Linux 的菜单、定时入账和 HTTP 刷新都通过此 CLI 写相同的配置/发布文件.
     # 在现有目录上加锁, 避免服务包批量保存覆盖同时写入的账单或刚刷新的订阅.
-    writes = args.cmd in ("add", "edit", "remove", "render", "defaults", "set-disabled",
-                          "record-usage", "reset-period", "enforce", "node-endpoint", "dns-routing")
+    writes = args.cmd in ("clear-external-cache", "ssh-direct", "usage-from-nft", "add", "edit", "remove",
+                          "render", "defaults", "set-disabled", "record-usage", "reset-period", "enforce",
+                          "node-endpoint", "dns-routing")
     if args.cmd == "pack-routes":
-        writes = bool(args.set or args.apply)
+        writes = bool(args.set or args.apply or args.save)
+    if args.cmd == "ssh-direct" and not args.check and (args.confirm or args.nat):
+        os.makedirs(args.base, mode=0o700, exist_ok=True)
     if writes and os.name == "posix" and os.path.isdir(args.base):
         import fcntl
         # 生产统计持有这把锁并通过子进程执行 render, 只有外部的服务包写操作参与竞争.
         stats_lock = None
         try:
-            if args.cmd == "pack-routes" and os.path.realpath(args.base) == "/opt/ai-stack/clash":
-                stats_lock = os.open("/run/clash_subs.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+            if args.cmd == "pack-routes" or (args.cmd == "ssh-direct" and not args.check):
+                lock_path = ("/run/clash_subs.lock" if os.path.realpath(args.base) == "/opt/ai-stack/clash"
+                             else os.path.join(args.base, ".stats.lock"))
+                stats_lock = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
                 fcntl.flock(stats_lock, fcntl.LOCK_EX)
             directory = os.open(args.base, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 fcntl.flock(directory, fcntl.LOCK_EX)
+                if os.path.lexists(os.path.join(args.base, ".clash-publish")):
+                    raise SystemExit("上次发布未完成, 已暂停写入, 请恢复完整快照")
                 return HANDLERS[args.cmd](args)
             finally:
                 os.close(directory)
@@ -3122,4 +3452,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        sys.exit(f"配置读写失败 ({type(exc).__name__}), 请核对文件内容和权限")

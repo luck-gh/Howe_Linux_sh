@@ -77,17 +77,26 @@ def install(args):
     expected = json.loads(args.baseline.read_text())
     if [digest(path) for path, _ in changes] != expected:
         raise ValueError("服务器源码与已核对基线不一致")
+    if (base / ".clash-publish").exists():
+        raise ValueError("未完成的发布需要先恢复")
     if args.rules_only and digest(menu) != expected[0]:
         raise ValueError("仅规则发布要求菜单候选与线上菜单完全相同")
     subprocess.run(["bash", "-n", menu], check=True)
     args.backups.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="pack-candidate-", dir=args.backups) as tmp:
-        stage = Path(tmp)
+        stage = Path(tmp) / "clash"
+        stage.mkdir(mode=0o700)
+        host_input = Path(str(base) + ".ssh-ipv4.yaml")
+        if host_input.is_symlink() or not host_input.is_file():
+            raise ValueError("请先确认本机管理入口")
+        candidate_input = Path(str(stage) + ".ssh-ipv4.yaml")
+        shutil.copyfile(host_input, candidate_input)
         for name in ("template.yaml", "defaults.yaml", "subs.yaml"):
             shutil.copyfile(base / name, stage / name)
         subs = yaml.safe_load((stage / "subs.yaml").read_bytes())["subscriptions"]
         originals = {p: digest(p) for p, _ in changes}
         inputs = {base / n: digest(stage / n) for n in ("template.yaml", "defaults.yaml", "subs.yaml")}
+        inputs[host_input] = digest(candidate_input)
         outputs = []
         for sub in subs:
             token = sub["token"]
@@ -107,7 +116,9 @@ def install(args):
         print(f"CHECKED={len(counts)} STATIC={sum(x for x, _, _ in counts)} "
               f"EXTERNAL={sum(y for _, y, _ in counts)}", flush=True)
         if args.rules_only:
-            changes = [(dest, src) for dest, src in changes[1:] if originals[dest] != digest(src)]
+            if any(originals[dest] != digest(src) for dest, src in changes[1:]):
+                raise ValueError("仅规则发布不能覆盖生成器, 请先完成三脚本差异审阅及合并")
+            changes = []
             outputs = [pair for pair, (_, _, changed) in zip(outputs, counts) if changed]
             print(f"CHANGED_GENERATORS={len(changes)} CHANGED_SUBSCRIPTIONS={len(outputs)}", flush=True)
         if not args.publish:
@@ -144,7 +155,7 @@ def main():
     parser.add_argument("--core", type=Path, required=True)
     parser.add_argument("--core-dir", type=Path, required=True)
     parser.add_argument("--rules-only", action="store_true",
-                        help="仅发布生成器和规则已变化的订阅, 保留节点、分组及其他字段")
+                        help="仅发布规则已变化的订阅, 禁止替换生成器、节点和分组")
     parser.add_argument("--publish", action="store_true", help="验证通过后发布, 默认只验证")
     args = parser.parse_args()
     os.umask(0o077)

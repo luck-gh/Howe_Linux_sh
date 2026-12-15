@@ -16,6 +16,8 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 
+import yaml
+
 from doc import clash_subs as subs
 from doc import clash_subs_stats as stats
 
@@ -122,11 +124,20 @@ def change_ports(before, after):
                        check=True, timeout=10)
 
 
+def ledger_document(base, rows):
+    """更新登记行时保留计量模块的其他顶层字段."""
+    path = subs.paths(base)['subs']
+    document = subs.load_yaml(path)
+    document['subscriptions'] = rows
+    return path, document
+
+
 def publish_with_ports(base, documents, original, desired):
+    address = subs.read_ssh_address(base)
     change_ports(original, desired)
     try:
-        subs.publish_subscription_documents(base, documents)
-    except OSError:
+        subs.publish_subscription_documents(base, documents, address)
+    except (OSError, yaml.YAMLError, UnicodeError):
         try:
             change_ports(desired, original)
         except (OSError, subprocess.SubprocessError) as exc:
@@ -151,7 +162,7 @@ def set_expiry(base, value, apply):
     for row in updated:
         load_external(base, row, defaults)
     documents = [render_document(base, row, defaults) for row in updated]
-    documents.append((subs.paths(base)['subs'], {'subscriptions': raw}))
+    documents.append(ledger_document(base, raw))
     publish_with_ports(base, documents, stats.current_disabled_set(), desired)
     print(f'已将 {len(raw)} 条订阅的到期日设置为 {value}')
 
@@ -202,7 +213,7 @@ def reset_usage(base, names):
         load_external(base, candidate, defaults)
         documents.append(render_document(base, candidate, defaults))
 
-    documents.extend([(state_path, state), (subs.paths(base)['subs'], {'subscriptions': raw})])
+    documents.extend([(state_path, state), ledger_document(base, raw)])
     publish_with_ports(base, documents, original, desired)
     print(f'已复位 {len(selected)} 条订阅的本期用量')
 

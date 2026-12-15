@@ -137,6 +137,7 @@ class NodeEndpointTests(unittest.TestCase):
         self.command("node-endpoint", "--from-server", "192.0.2.10",
                      "--server", "node.example.com")
         self.command("init")
+        self.command("ssh-direct", "--observed", "1.1.1.1", "--confirm", "1.1.1.1")
         clash.write_defaults(str(self.base), {
             "quality_check_enabled": "off", "exit_ip_show_enabled": "off",
             "static_strategy": "on", "static_proxies": [

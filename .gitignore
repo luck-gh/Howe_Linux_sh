@@ -3,3 +3,6 @@ ai_stack/doc/__pycache__/
 *.pyc
 __pycache__/
 *.py[cod]
+*.ssh-ipv4.yaml
+.clash-publish/
+.stats.lock

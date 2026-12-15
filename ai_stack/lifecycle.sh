@@ -210,6 +210,12 @@ install_or_update() {
     confirm_installation && break
   done
 
+  # 在写入安装配置和替换运行脚本前, 核对本机已独立确认的入口.
+  if $INST_SINGBOX; then
+    use_current_ipv4 || return 1
+    python3 -B "$_AI_STACK_DIR/doc/clash_subs.py" --base "$BASE_DIR/clash" \
+      ssh-direct --observed "$VPS_IP" --check || return 1
+  fi
   install_deps
   setup_dirs
   write_env

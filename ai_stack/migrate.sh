@@ -1553,6 +1553,8 @@ _mig_activate_native_services() {
     source "$base/.env" || return 1
     local previous_ip="$VPS_IP"
     use_current_ipv4 || return 1
+    python3 -B "$_AI_STACK_DIR/doc/clash_subs.py" --base "$base/clash" \
+      ssh-direct --observed "$VPS_IP" --check || return 1
     python3 - "$base" "$previous_ip" "$VPS_IP" <<'PY'
 from pathlib import Path
 import sys

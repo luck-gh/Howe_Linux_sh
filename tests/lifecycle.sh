@@ -183,6 +183,7 @@ nodes:
   - {server: external.example, sni: external.example}
 YAML
   PUBLIC_IP=1.1.1.1
+  printf 'address: 1.1.1.1\nnat: false\n' > "$BASE_DIR/clash.ssh-ipv4.yaml"
   setup_clash_subscription() { :; }; write_singbox_config() { :; }
   render_clash_subscription() { :; }; setup_clash_nft() { :; }
   systemctl() { printf '%s\n' "$*" >> "$CASE_DIR/events"; }
@@ -207,6 +208,7 @@ nodes:
 YAML
   cp "$BASE_DIR/clash/nodes.yaml" "$CASE_DIR/original-nodes.yaml"
   PUBLIC_IP=1.1.1.1
+  printf 'address: 1.1.1.1\nnat: false\n' > "$BASE_DIR/clash.ssh-ipv4.yaml"
   setup_clash_subscription() { :; }; write_singbox_config() { :; }
   render_clash_subscription() {
     # 确认真实迁移路径在渲染前保留完整域名节点, 包括独立的 SNI 契约.
@@ -233,7 +235,8 @@ native_startup_failure() {
 }
 
 clash_install_model() {
-  DOMAIN= DEPLOY_MODE=single VPS_IP=1.1.1.1
+  DOMAIN= DEPLOY_MODE=single VPS_IP=1.1.1.1 PUBLIC_IP=1.1.1.1
+  printf 'address: 1.1.1.1\nnat: false\n' > "$BASE_DIR/clash.ssh-ipv4.yaml"
   INST_SINGBOX=true INST_CADDY=false INST_DIFY=false
   CLASH_PORT_MIN=15443 CLASH_PORT_MAX=15458
   preflight() { :; }; collect_config() { :; }; confirm_installation() { :; }
@@ -251,6 +254,14 @@ clash_install_model() {
   install_frp_server() { :; }; configure_firewall() { :; }
   start_services() { touch "$CASE_DIR/services-started"; }
   health_check() { :; }; print_summary() { :; }
+}
+
+clash_detection_blocks_install() {
+  clash_install_model
+  printf 'address: 8.8.8.8\nnat: false\n' > "$BASE_DIR/clash.ssh-ipv4.yaml"
+  write_env() { touch "$CASE_DIR/written"; }
+  install_or_update </dev/null && return 1
+  [[ ! -f "$CASE_DIR/written" && ! -f "$CASE_DIR/services-started" ]]
 }
 
 first_clash_install_has_subscription_inbound() {
@@ -487,6 +498,7 @@ run_case postgres_init_script postgres_init_script_is_backed_up
 run_case native_ip_and_startup native_ip_and_startup
 run_case native_domain_endpoint_survives native_domain_endpoint_survives
 run_case native_startup_failure native_startup_failure
+run_case clash_detection clash_detection_blocks_install
 run_case first_clash_install first_clash_install_has_subscription_inbound
 run_case clash_setup_failure clash_setup_failure_stops_install
 run_case health_json_lines restore_verification '{"State":"running","Health":"healthy"}' 0

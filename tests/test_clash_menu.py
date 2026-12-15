@@ -296,57 +296,114 @@ _clash_menu_refresh
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(trace[1:], ['setup', 'caddy', 'certificate', 'reload', 'cache', 'render', 'list'])
 
+    def prepare_routes(self):
+        pool = self.fixture.pool
+        (self.fixture.base / "clash.ssh-ipv4.yaml").write_text("address: 1.1.1.1\nnat: false\n")
+        for sub in self.fixture.subscriptions["subscriptions"]:
+            dest = pool / "output" / sub["token"] / "clash.yaml"
+            dest.parent.mkdir(parents=True)
+            dest.write_text(yaml.safe_dump({
+                "proxies": [{"name": "n", "server": "example.test"}],
+                "proxy-groups": [{"name": "代理", "proxies": ["VPS 节点", "高速"]},
+                                 {"name": "VPS 节点", "proxies": ["n"]},
+                                 {"name": "高速", "proxies": ["VPS 节点"]}],
+                "rules": ["MATCH,代理"],
+            }, allow_unicode=True), encoding="utf8")
+
     def test_service_pack_menu_routes_and_cancels_without_reloading(self):
-        stubs = r'''
-W='\033[1m' N='\033[0m'
-_clash_query() {
-  printf 'QUERY %s\n' "$*" >> "$MENU_TRACE"
-  case "$*" in
-    'list --brief') : ;;
-    'list --names') printf 'synthetic-0\nsynthetic-1\n' ;;
-    'pack-routes'|'pack-routes --name synthetic-1')
-      printf 'ai=static\nstreaming=speed\ndev=speed\nbanking=default\nsocial=default\nip=default\ndirect=direct\nwindows=direct\n' ;;
-    *) return 97 ;;
-  esac
-}
-python3() {
-  shift 3
-  case "$*" in
-    'pack-routes --set '*|'pack-routes --name synthetic-1 --set '*)
-      printf 'SET %s\n' "$*" >> "$MENU_TRACE" ;;
-    *) echo MUTATION_FORBIDDEN >> "$MENU_TRACE"; return 98 ;;
-  esac
-}
-setup_clash_subscription() { echo MUTATION_FORBIDDEN >> "$MENU_TRACE"; }
-reload_clash_subscription() { echo MUTATION_FORBIDDEN >> "$MENU_TRACE"; }
-write_caddyfile() { echo MUTATION_FORBIDDEN >> "$MENU_TRACE"; }
-render_clash_subscription() { echo MUTATION_FORBIDDEN >> "$MENU_TRACE"; }
-'''
-        cases = (
-            ('cancel', 'refresh_clash_subscription', '10\n1\n2\n0\n0\n\n0\n',
-             'pack-routes', []),
-            ('global', '_clash_menu_pack_routes', '1\n2\n3\n3\n2\n0\n',
-             'pack-routes', ['pack-routes --set streaming default', 'pack-routes --set dev speed']),
-            ('direct_windows', '_clash_menu_pack_routes', '1\n7\n5\n8\n5\n0\n',
-             'pack-routes', ['pack-routes --set direct direct', 'pack-routes --set windows direct']),
-            ('subscription', '_clash_menu_pack_routes', '3\n1\n1\n6\n4\n0\n',
-             'pack-routes --name synthetic-1',
-             ['pack-routes --name synthetic-1 --set ai static', 'pack-routes --name synthetic-1 --set ip inherit']),
-        )
+        self.prepare_routes()
         before = self.fixture.snapshot()
-        for label, command, user_input, query, setters in cases:
-            with self.subTest(scope=label):
-                result, trace = self.fixture.run(stubs+command, user_input)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn('QUERY '+query, trace)
-                self.assertIn('\x1b[1m[6]\x1b[0m IP 检测', result.stdout)
-                self.assertNotIn(r'\033', result.stdout)
-                self.assertEqual([x for x in trace if x.startswith('SET ')], ['SET '+x for x in setters])
-                self.assertEqual(self.fixture.snapshot(), before)
-                self.assertFalse(any(x.startswith('SYSTEMCTL ') for x in trace))
-                self.assertNotIn('MUTATION_FORBIDDEN', trace)
-                self.assertNotIn('EXTERNAL_FORBIDDEN', trace)
-                self.assertNotIn('NETWORK_FORBIDDEN', trace)
+        result, trace = self.fixture.run("refresh_clash_subscription", "10\n1\n5 1\n0\nn\n0\ny\n\n0\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fixture.snapshot(), before)
+        self.assertIn("高速(1) 2包", result.stdout)
+        self.assertIn("高速(1) 3包", result.stdout)
+        self.assertIn("静态 IP(5) 1包", result.stdout)
+        self.assertIn("确认丢弃", result.stdout)
+        self.assertNotIn("社交", result.stdout)
+        self.assertFalse(any(x.startswith("SYSTEMCTL ") or "FORBIDDEN" in x for x in trace))
+
+        result, trace = self.fixture.run("_clash_menu_pack_routes",
+            "1\n12 3\n5 7\n2 2\n2 e\n12 e\nS clip.example.test\n5 k\n5 s video.example.test\n"
+            "a s tmp.example.org\n6 x\n0\ns\n0\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("已保存并更新订阅规则", result.stdout)
+        self.assertIn("错误", result.stdout)
+        self.assertNotIn("FORBIDDEN", "".join(trace))
+        data = yaml.safe_load((self.fixture.pool / "defaults.yaml").read_bytes())["defaults"]
+        self.assertEqual(data["pack_routes"], {"streaming": "vps"})
+        rules = data["pack_rules"]["streaming"]
+        self.assertIn("S clip.example.test", rules)
+        self.assertIn("S video.example.test", rules)
+        self.assertIn("S tmp.example.org", rules)
+        self.assertFalse(any(x.startswith("SYSTEMCTL ") for x in trace))
+
+        result, trace = self.fixture.run("_clash_menu_pack_routes",
+            "3\n2 5\n2 4\n2 E\nA K samplekey\n0\nS\n0\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("静态 IP 不可用", result.stdout)
+        self.assertIn("已保存", result.stdout)
+        outputs = self.fixture.pool / "output"
+        def read_rules(i):
+            return yaml.safe_load((outputs / f"synthetic-token-{i}" / "clash.yaml").read_bytes())["rules"]
+        self.assertIn("DOMAIN-KEYWORD,samplekey,DIRECT", read_rules(1))
+        self.assertIn("DOMAIN-SUFFIX,tmp.example.org,VPS 节点", read_rules(0))
+        self.assertNotIn("DOMAIN-KEYWORD,samplekey,DIRECT", read_rules(0))
+        result, _ = self.fixture.run("_clash_menu_pack_routes", "3\nr\ns\n0\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(read_rules(1), read_rules(0))
+        self.assertEqual(yaml.safe_load((self.fixture.pool / "subs.yaml").read_bytes()),
+                         self.fixture.subscriptions)
+        result, _ = self.fixture.run("_clash_menu_pack_routes", "1\nR\nS\n0\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("DOMAIN-SUFFIX,telegram.org,高速", read_rules(0))
+        self.assertNotIn("DOMAIN-SUFFIX,tmp.example.org,VPS 节点", read_rules(0))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "真实终端按键需要 Linux PTY")
+    def test_route_terminal_arrows_escape_scroll_and_save(self):
+        import fcntl
+        import pty
+        import select
+        import struct
+        import termios
+        self.prepare_routes()
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 19, 96, 0, 0))
+        env = dict(self.fixture.env, TERM="xterm-256color", LC_ALL="C.UTF-8")
+        proc = subprocess.Popen([sys.executable, "-B", ROOT / "ai_stack/clash_routes_menu.py",
+                                 "--base", self.fixture.pool], stdin=slave, stdout=slave, stderr=slave, env=env)
+        os.close(slave)
+        self.addCleanup(proc.wait, timeout=5)
+        self.addCleanup(proc.kill)
+        def expect(label):
+            data = bytearray()
+            until = time.monotonic() + 12
+            while label.encode() not in data:
+                if time.monotonic() > until or not select.select([master], [], [], 4)[0]:
+                    self.fail(f"终端未显示 {label}, {bytes(data[-350:])!r}")
+                data.extend(os.read(master, 8192))
+            return bytes(data)
+
+        expect("0 返回")
+        while select.select([master], [], [], 0.05)[0]:
+            os.read(master, 8192)
+        self.assertFalse(select.select([master], [], [], 0.2)[0], "闲置不应持续重绘")
+        os.write(master, b"\x1bOB\r")
+        self.assertLess(len(expect("1–5")), 1500)
+        os.write(master, b"4\x1b")
+        expect("已取消")
+        os.write(master, b"\r2\r2 e\r")
+        expect("IPv6 CIDR")
+        os.write(master, b"\x1b[6~\x1b[6~")
+        expect("spotify.com")
+        os.write(master, b"\x1bOA\r\x15S keyboard.example.org\r0\rs\r")
+        expect("已保存")
+        os.write(master, b"0\r")
+        self.assertEqual(proc.wait(timeout=5), 0)
+        data = yaml.safe_load((self.fixture.pool / "defaults.yaml").read_bytes())["defaults"]
+        self.assertEqual(data["pack_routes"], {"streaming": "vps"})
+        self.assertIn("S keyboard.example.org", data["pack_rules"]["streaming"])
 
 
 def benchmark(shell_source, repetitions):

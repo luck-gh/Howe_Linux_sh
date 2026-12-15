@@ -14,6 +14,16 @@ import yaml
 
 
 class ProxyRuntimeTest(unittest.TestCase):
+    def test_ssh_input_must_match_rehearsal(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runtime, 'SUBS', Path(tmp, 'clash')):
+            state = Path(tmp, 'clash.ssh-ipv4.yaml')
+            state.write_text("address: 1.1.1.1\nnat: false\n")
+            record = {'ssh_input_sha256': runtime.sha256(state)}
+            runtime.check_host_input(record)
+            state.write_text("address: 8.8.8.8\nnat: false\n")
+            with self.assertRaises(runtime.RuntimeErrorSafe):
+                runtime.check_host_input(record)
+
     def test_meter_stage_checks_source_age_ledger_and_zero_counter(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

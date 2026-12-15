@@ -141,30 +141,52 @@ python3 ai_stack/doc/clash_subs.py --base /path/to/candidate-clash render --all
 
 ## 服务包分流
 
-从仓库根目录运行 `bash ai_stack/ai-stack-setup.sh`, 依次选择「AI 服务栈管理 → 配置查询与修改 → Clash 订阅管理 → [10] 服务包分流」, 再选择全局默认或某个订阅, 设置该服务包的出口。
+从仓库根目录运行 `bash ai_stack/ai-stack-setup.sh`，进入「AI 服务栈管理 → 配置查询与修改 → Clash 订阅管理 → [10] 服务包分流」，选择全局默认或单份订阅。第一级按渠道统计包数，只显示编号、包名和当前渠道数字。第二级直接编辑包内规则。规则继承所在包的渠道，不增加客户端选择组。
 
-| 服务包 | 内置默认 |
-|---|---|
-| AI (`ai`)、IP 查询 (`ip`) | 静态 IP (`static`) |
-| 流媒体 (`streaming`)、开发 (`dev`) | 高速 (`speed`) |
-| 金融 (`banking`)、社交 (`social`) | 默认代理 (`default`) |
-| 直连包 (`direct`)、Windows 包 (`windows`) | 直连 (`direct`) |
+| 渠道 | 名称 | 作用 |
+| --- | --- | --- |
+| 1 | 高速 | 使用订阅已有的「高速」选择组 |
+| 2 | VPS 节点 | 使用「VPS 节点」选择组 |
+| 3 | 默认 | 沿用模板和该包已有的默认路由语义 |
+| 4 | 直连 | 使用 DIRECT |
+| 5 | 静态 IP | 使用已有的「静态IP」选择组 |
 
-直连包匹配豆包、DeepSeek、东方财富、天眼查和华住的确定域名后缀 (华住官网为 hworld.com, 旧域 huazhu.com 会跳转), 不改变 AI 或金融包。
-Windows 包只匹配联网探测、系统更新及 Microsoft Store 目录与下载端点; 不改变 Office 或微软账户的模板规则。
-直连包与 Windows 包若显式选「默认代理」则送到主代理组。
-Telegram 的域名与模板已有 IPv4/IPv6 网段随社交包选择; 默认或目标组不存在时保留模板分流。
-只为订阅生成客户端规则, 不把个人覆写、管理 IP 或本机 DNS 写进服务器配置。
+| 包编号 | 服务包 | 内置渠道 |
+| --- | --- | --- |
+| 1 | AI 服务 (`ai`) | 5 |
+| 2 | 流媒体 (`streaming`) | 1 |
+| 3 | 开发与下载 (`dev`) | 1 |
+| 4 | 支付与金融 (`banking`) | 3 |
+| 5 | IP 检测 (`ip`) | 5 |
+| 6 | 国内服务 (`direct`) | 4 |
+| 7 | Windows (`windows`) | 4 |
 
-`defaults.yaml` 的 `defaults.pack_routes` 逐包覆盖内置默认, `subs.yaml` 各订阅的
-`pack_routes` 再逐包覆盖全局。订阅选择「继承全局默认」会移除该包的订阅级覆盖。
+**编辑与保存**
 
-「高速」默认选「VPS 节点」, 有「静态IP」或「外购」组的订阅还可手动选这些组。
-四个出口组齐全时, 客户端组列表和主代理组中的出口选项依次为「VPS 节点」「静态IP」「高速」「外购」。
-主代理组也可选择「高速」。选中子组后, 流量使用该子组当前选项。
-要使用实际的静态出口, 在「静态IP」组选择具体静态节点; 组首的服务包说明项使用 VPS 出口。
-选「默认代理」的包沿用模板规则。
-选「静态 IP」但订阅没有可用静态组时, 该包也沿用模板规则。
+在支持方向键的终端中用 ↑↓ 或翻页键选择，回车在底栏编辑，Esc 取消当前输入。长列表随光标滚动。快捷命令按空格分隔，字母不区分大小写，输入后回车。星号标记暂存修改。空闲时阻塞等待按键，退出时恢复终端。未启用交互终端时支持同样的整行命令。
+
+| 位置 | 输入 | 操作 |
+| --- | --- | --- |
+| 一级 | `5 1` | 将 IP 检测改为高速，其他包保持原渠道 |
+| 一级 | `2 E` / `2 R` | 进入流媒体规则列表 / 恢复该包的渠道和规则 |
+| 二级 | `12 E` / `5 S telegram.org` | 编辑第 12 条 / 将第 5 条改为后缀匹配。已有相同规则时拒绝重复 |
+| 二级 | `5 K` / `A S example.com` / `5 X` | 保留值改类型 / 增加后缀 / 删除第 5 条 |
+| 两级 | `R` | 一级恢复全部包的渠道和规则，二级只恢复当前包的规则列表。全局恢复内置值，单订阅恢复继承 |
+| 两级 | `S` / `0` | 统一保存全部暂存项 / 返回。二级返回时保留修改，一级有改动时须明确确认丢弃 |
+
+D 为精确主机，S 为域名后缀，K 为关键词，4 和 6 分别为 IPv4 和 IPv6 CIDR。编辑器校验域名、地址族、掩码、重复规则、跨包网段冲突和固定直连。精确例外优先，后缀按包含关系排序，关键词靠后，地址规则使用 `no-resolve`。输入 `12 3` 会按第 12 个包处理，当前只有七个包，越界会报错。包内无独立渠道。
+
+`defaults.yaml` 的 `defaults.pack_routes` 和 `defaults.pack_rules` 分别覆盖内置渠道与规则。单份订阅在 `subs.yaml` 逐包覆盖全局，缺键即继承。修改列表时保存该包完整列表，空列表表示清空。保存只提交分流字段，在锁内重新读取账本，拒绝覆盖其他会话已保存的分流变化。打开菜单和移动光标不触发渲染。存量独立 `social` 设置会停止发布，须先确认与 `streaming` 合并后的目标。旧版静态包清单若不同于已核对的 AI 和 IP 检测组合，也要先审阅。
+
+**首条命中与缺组处理**
+
+- Telegram 的域名、6 条 IPv4 与 3 条 IPv6 网段，Twitter/X、Facebook、Instagram 的网站与资源域名和 YouTube 共用流媒体渠道。未开通高速、已关闭或选择的组不存在时，流媒体回到本订阅主代理组。显式选择其他可用渠道时整个包一起切换。
+- 缺组的订阅列出不可用渠道，编号固定。AI 和 IP 检测无静态组时按原模板处理，保留模板中 OpenAI、Anthropic 的主代理规则。支付与金融默认交给模板。国内服务与 Windows 选择默认时走主代理，目标组不可用时保留直连。开发下载端点的例外见下表。
+- 国内服务含豆包、DeepSeek、东方财富、天眼查及华住，东方财富覆盖 `eastmoney.com`、`eastmoneyfutures.com` 和 `dfcfw.com`。Windows 限于联网探测、更新及商店目录和下载端点，Office 与登录规则沿用模板。
+- 「高速」默认选「VPS 节点」，拥有静态或外购组时可在组内选择。静态组的说明项使用 VPS 出口，实际使用静态出口时应保持原静态节点选中。仅更新规则不会改节点与组成员，说明项在下一次完整生成时更新。
+- 固定直连不计入包数。仅生成本机已核验的 SSH 公网 IPv4，另含服务商后缀 `dmit.io`、`bwh81.net`、`bandwagonhost.com`、`64clouds.com`，以及精确主机 [Vultr](https://my.vultr.com/)、[DigitalOcean](https://cloud.digitalocean.com/)、[Akamai Cloud](https://cloud.linode.com/)、[Hetzner](https://console.hetzner.com/)。
+- 环回与私网保留 `127/8`、`10/8`、`172.16/12`、`192.168/16`、`::1/128`、`fc00::/7` 和 `fe80::/10`。移除整段 Apple、共享地址、Fake-IP 和组播直连。局域网发现只在指定组播目的和 UDP 端口保留 mDNS、LLMNR、SSDP。使用 [Tailscale 等共享地址组网](https://tailscale.com/docs/reference/reserved-ip-addresses) 时，先检查个人路由和必要的特定直连例外。
+- 订阅 YAML 的 `rules` 以注释分段。解析后按[首条命中](https://wiki.metacubex.one/config/rules/)执行，客户端规则页可搜索域名、网段和目标。客户端的个人前置规则仍可能先命中。刷新订阅不重新探测管理地址，首次安装和迁移先完成[本机登记](#每台服务器独立登记-ssh-入口)。
 
 开发包保留 GitHub 的现有分流，并为以下下载服务生成独立规则。
 
@@ -181,7 +203,7 @@ Telegram 的域名与模板已有 IPv4/IPv6 网段随社交包选择; 默认或�
 
 订阅管理的 `add` 和 `edit` 支持 `--speed-group off` 或 `--speed-group on`。未显式设置的已有订阅沿用已发布的高速组状态；首次生成的新订阅沿用原有开组默认值。
 
-在已部署目录中可用同一入口查询和发布客户端配置。
+在已部署目录中可用同一入口查询和发布客户端配置。仅更新规则时沿用节点、分组和 DNS。
 
 ```bash
 python3 clash_subs.py --base . pack-routes
@@ -191,7 +213,7 @@ python3 clash_subs.py --base . pack-routes --name NAME --set ai inherit
 python3 clash_subs.py --base . pack-routes --apply
 ```
 
-`--set` 保存后发布受影响的已有订阅, 全局修改仅影响继承该包的订阅。
+`--set` 保存后重新生成当前范围内订阅的规则，全局修改不会覆盖已有的订阅级选择。
 `--apply` 用当前设置更新已有订阅的分流, 可加 `--name NAME` 限定单个订阅。
 发布复用已有节点, 无需触发统计或 IP 质量刷新, 客户端更新订阅后生效。
 
@@ -343,11 +365,65 @@ exit_ip_show_for_static: on     # [静态] 末尾 (IP)
 - 字段编辑器或子选择器**不允许**用户输入字符串确认布尔值;布尔即 toggle
 
 
+### 每台服务器独立登记 SSH 入口
+
+先在服务商控制面核对这台机器的公网 IPv4 或 NAT 端口映射，再通过独立管理通道核实连接到预期主机。出站探测、节点域名、订阅域名和 CDN 都不能证明 SSH 入口。每台机器单独操作，不从迁移包复制登记，也不把实际地址提交到仓库。
+
+在仓库根目录执行以下命令。变量 `SSH_IPV4` 由操作者填入**已经核验的入口**。两种登记方式只选一种，登记本身会更新已有订阅。
+
+```bash
+# 普通入口，要求本次 VPS_IP 发现与已核验入口一致
+bash ai_stack/ai-stack-setup.sh clash-ssh --confirm "$SSH_IPV4"
+# NAT 映射，要求独立核验映射，仍须成功发现有效的公网 IPv4
+bash ai_stack/ai-stack-setup.sh clash-ssh --nat "$SSH_IPV4"
+# 只核对，随后按需只重新生成现有订阅的规则
+bash ai_stack/ai-stack-setup.sh clash-ssh --check
+bash ai_stack/ai-stack-setup.sh clash-ssh
+```
+
+- 入口复用 `lib/public_ip.sh` 的 IPv4 探测。普通模式发现漂移、两种模式探测失败或输入非法都停止发布。NAT 模式保留已核验的映射地址，映射变更后必须重新核验并登记。脚本不会猜测新入口。
+- 默认输入为订阅目录的同级文件 `/opt/ai-stack/clash.ssh-ipv4.yaml`，权限 0600。只保存 `address` 和是否独立核验 NAT 映射的 `nat` 布尔值。实验环境可在 `clash-ssh` 后先给 `--base DIR`，对应 `DIR.ssh-ipv4.yaml`。输入、发布目录和备份不得进 Git。
+- 空机先准备 Python 3、PyYAML 和 curl，再登记。安装、重新生成安装配置及迁移激活都须先核对目标机输入。目标迁移预演仅借用目标机输入生成候选，准备与激活时再次比对输入摘要。旧机的输入随旧机保留。运行脚本有差异时先审阅和合并，禁止以仓库整文件覆盖。首次接入已有订阅前要保留全部原产物，缺少节点或分组时停止。
+- SSH 规则在每份订阅首位，格式为 `IP-CIDR,<当前入口>/32,DIRECT,no-resolve`。服务端例外以 `template.yaml` 为准，手写同址规则在地址变化后仍保留。先核对仅存在于旧产物的手工规则并将必要的服务端例外放回模板。不要直接编辑可再生的输出。仅重生成沿用已发布的节点、分组和 DNS，不重载服务，不刷新出口或质量信息。
+- 按需刷新和 `render --all` 读取已经登记的输入，不发起 SSH 地址发现。没有有效输入就不生成新的订阅。刷新失败会记录错误，保留完整的旧快照。HTTP 200 可能是旧快照，必须解析每份 YAML 对比规则和实际目标。
+- 写入与计量共用锁顺序。所有候选都生成并回读后才逐项原子替换，发布后再逐份回读，失败时逆序撤销。强制中断或回退失败遗留 `.clash-publish/` 时暂停发布。仓库配套下载服务也会拒绝混合快照，异步计量版仍可读取已有产物，目录中 `destinations.yaml` 按零起始编号对应旧文件 `N.old`。先隔离写入，核对并恢复完整备份，确认输入与每份产物一致后再移走残留目录。不得直接删掉标记继续发布。
+
+### 仅分流发布与恢复
+
+已有线上计量实现时使用 `ai_stack/clash_routes_release.py`。先对照管理仓库与运行目录内的生成、统计、下载三脚本。分别在两个原生成器上合并分流改动，再用运行版本对应的计量和下载程序隔离验证。发布入口只更新清单指定的管理脚本、两份独立候选生成器、主机登记和现有订阅的规则，不调用菜单 [7]，不替换计量、下载程序或重启服务。
+
+候选目录按发布脚本的 `CODE` 列表放文件，`runtime/clash_subs.py` 是保留现用计量的版本。独立核对后提供 JSON 清单。字段 `installed` 按 `CODE`、`PROTECTED` 和 `host` 记录当前文件的 SHA-256，未安装的新文件填 `null`。`candidates` 记录各候选文件摘要，`core` 记录已验证 Mihomo 的摘要。清单和备份只放私有目录。普通 SSH 直连场景必须同时匹配客户端已核实的数字入口、当前连接的服务端地址及本次公网探测。NAT 映射不使用这一自动发布路径。
+
+```bash
+release=(python3 -B "$source/ai_stack/clash_routes_release.py" --repository "$repo")
+inputs=(--source "$source" --baseline "$baseline" --core "$mihomo" --core-dir "$core_dir")
+printf '%s\n' "$SSH_IPV4" | "${release[@]}" check "${inputs[@]}"
+# 确认核对范围与回退入口后执行
+printf '%s\n' "$SSH_IPV4" | "${release[@]}" publish "${inputs[@]}"
+# backup 取本次 BACKUP 输出的目录名
+"${release[@]}" check-restore "$backup"
+"${release[@]}" verify --backup "$backup" --wait-refresh 180
+# 仅在需要恢复时执行
+"${release[@]}" restore "$backup"
+"${release[@]}" verify
+```
+
+预检先用原生成器复算已发布规则，发现仅存在于发布文件中的手工差异就停止。新候选逐一通过 Mihomo 解析、重复生成和非规则字段比较。发布前在统计锁和目录锁内复核摘要，创建独立私有快照并回读，每次单独保存，不轮换旧备份。发布中断后若有 `routes-pending`，先核对其记录的回退点，执行 `check-restore` 和 `restore` 后再验证，禁止直接删标记。恢复会反向更新受管脚本和规则，不用旧订阅文件覆盖新的节点及流量信息，后续已有独立改动时拒绝过期回退。
+
+`verify` 从模板和 Caddy 确认原站点，在原 HTTPS 地址核对实际响应正文和计量头。加 `--all-sites` 时也核对当前主域的站点。加 `--origin` 只经本机 Caddy 检查源站，仍严格验证每个主机名和证书链，必须单独报告公网结果。指定 `--backup` 时还对比规则摘要及当前管理入口。轻量计量版异步刷新在运行目录的 `.render-*` 私有副本生成，使用所属运行目录的本机登记。指定 `--wait-refresh` 时必须观察到全部产物被重新生成，超时不算成功。真实客户端的个人覆写、当前选中节点、实际出站与境外访问仍需单独验收。
+
+### 上线前验收和回退
+
+1. 先备份目标机的登记文件、生成器、统计和下载脚本、模板、配置与全套订阅产物。在私有副本逐一审阅 `clash_subs.py`、`clash_subs_stats.py` 和 `clash_subs_serve.py` 的线上差异，尤其保留差分入账、周期重置、超限和到期停用、告警与下载响应头。逐项合并后再验。不要使用订阅菜单 [7] 或整包安装替代合并。
+2. Linux 隔离环境运行 `bash tests/public_ip.sh`、`bash tests/lifecycle.sh`，再运行 `python3 -m unittest discover -s tests -p 'test_*.py' -v`。在仅回环网络的独立 Linux 环境可将 `HOWE_TEST_MIHOMO` 与 `HOWE_TEST_MIHOMO_DIR` 指向测试内核与离线 GEO 数据目录，`HOWE_TEST_CLASH_RUNTIME` 指向已审阅且不含生产数据的异步计量运行脚本副本。使用独立的 Mihomo 配置目录逐份执行 `mihomo -t -d "$TEST_DIR" -f "$CANDIDATE"`。确认订阅入口、节点、DNS、其他规则和计量没有意外变化。
+3. 经批准后逐机登记，核对每条原订阅的完整 YAML。再次按需刷新，复核 SSH 首条规则、旧址清理、精确例外、流媒体内各站点的共同出口。使用隔离客户端验证域名、IPv4 和 IPv6 首条命中与实际出口，再验证原节点与静态出口。失败时在写锁保护下成套恢复原脚本、登记和产物，保留发布后新增的流量账本与计数器，不用旧账本覆盖新用量。再次从原订阅逐份验证。
+
 ### Windows 本机管理地址直连
 
-个人规则只留在客户端。PowerShell 示例 (每次执行时从已有 SSH 别名读取管理 HostName，域名则重新解析)：
+以下示例中的域名应替换为个人管理域名，只放在隔离客户端的个人覆写中，置于宽泛代理和 MATCH 前。它匹配域名及子域名，不匹配 SSH 别名，不展开任何 DNS 或 CDN 地址。
 
-    powershell -NoProfile -File ai_stack/Update-ClashManagementDirect.ps1 -SshAlias vps-dama -OutputFile C:\path\to\management-direct.txt
+```text
+DOMAIN-SUFFIX,example.com,DIRECT
+```
 
-先加 `-Preview` 检查。把输出文件作为本机的 Mihomo `rule-providers` 条目，设 `type: file`、`behavior: classical`、`format: text` 和本机 `path`；在本机规则前部引用 `RULE-SET,management-direct,DIRECT`，不上传到订阅服务器。迁移后更新 SSH 管理地址或使用指向真实管理入口的 DNS-only 域名；不得用经 CDN 代理的域名替代 SSH 地址。可由本机刷新流程调用，脚本不安装计划任务也不重载客户端。无法解析时保留上次文件；不要指向已有个人覆写文件。
-
+保留现有手工 SSH 应急直连及其他个人覆写。SSH 别名中的 HostName 如果仍指向旧 IP，须单独核验并更新，刷新订阅不会修改它。先备份本机覆写，在隔离副本中检查域名和子域名命中 DIRECT、无关域名及现有例外不变。回退时只撤掉新增行或恢复原副本。个人规则不上传服务器。

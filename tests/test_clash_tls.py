@@ -201,6 +201,9 @@ setup_clash_serve_service() { :; }
     def install(self, certificate_status):
         body = r'''
 INST_DIFY=false DEPLOY_MODE=standalone
+source "$1/lib/public_ip.sh"
+PUBLIC_IP=1.1.1.1
+printf 'address: 1.1.1.1\nnat: false\n' > "$BASE_DIR/clash.ssh-ipv4.yaml"
 record() { printf '%s\n' "$1" >> "$BASE_DIR/install-order"; }
 preflight() { :; }; collect_config() { :; }; confirm_installation() { :; }
 install_deps() { :; }; setup_dirs() { :; }; write_env() { :; }

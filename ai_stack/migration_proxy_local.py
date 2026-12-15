@@ -20,6 +20,7 @@ from migration_proxy_stage import StageError, caddy_hosts, check_clash, check_fr
 
 
 BASE = Path("/var/lib/howe-migration")
+HOST_CLASH = Path("/opt/ai-stack/clash")
 GENERATOR = Path(__file__).with_name("doc") / "clash_subs.py"
 
 
@@ -169,7 +170,16 @@ def check_local(stage, recovery, output):
         target_exit = ipaddress.ip_address(value)
         require(target_exit.is_global, "目标实测出口不是公网地址")
         retired = rewrite_extra(base, target_exit)
-        generator("render", "--all", "--refresh-quality", base=base, timeout=300)
+        # 入口只取目标机的独立登记, 不继承归档里源机的信息.
+        from doc.clash_subs import ssh_path, read_ssh_address
+        read_ssh_address(HOST_CLASH, str(target_exit))
+        local_input = Path(ssh_path(base))
+        with local_input.open("xb") as stream:
+            stream.write(Path(ssh_path(HOST_CLASH)).read_bytes())
+        generator("render", "--all", "--refresh-quality", "--observed", str(target_exit),
+                  base=base, timeout=300)
+        input_digest = sha256(local_input)
+        local_input.unlink()
         subscription_check(base, target_exit)
         rule_file = scratch / "clash-subs.nft"
         rule_file.write_bytes(generator("nft-config", base=base))
@@ -181,6 +191,7 @@ def check_local(stage, recovery, output):
             json.dump({
                 "format": 1, "candidate_handoff_sha256": source_handoff,
                 "target_recovery_sha256": sha256(recovery / "manifest.json"),
+                "ssh_input_sha256": input_digest,
                 "target_exit": str(target_exit), "retired_self_references": retired,
                 "subscription_sites": len(source_subscriptions), "final_clash_metering": False,
             }, stream, ensure_ascii=False, indent=2)

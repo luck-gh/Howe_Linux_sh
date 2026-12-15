@@ -13,8 +13,8 @@ Linux VPS 管理工具箱，集成 AI 服务栈一键部署与 sing-box + Clash 
 - sing-box AnyTLS 多订阅，每订阅独立端口 + 密码
 - nftables 流量统计 + 超额自动限流（无需重启）
 - Clash / Mihomo 订阅渲染，支持外购节点合并
-- 静态 IP 出口：每订阅可挂载远端 socks5 资源池，按服务关键词
-  分流（AI / 流媒体 / 银行 / 社交 / IP 检测），客户端只看到 sing-box 不暴露原始凭据
+- 订阅管理 [10] 提供[七个服务包和五个渠道](ai_stack/doc/README.md#服务包分流)，可按订阅覆盖渠道和逐条规则。
+  Telegram、Twitter/X、Facebook、Instagram 与 YouTube 同属流媒体。静态 IP 资源池的上游凭据只留在服务端。
 - 订阅 URL 格式：`https://<domain>/sub/<token>/<name>.yaml`
 - 节点入口支持稳定域名或 IP, 可在订阅菜单 `[e] 节点入口` 修改; 域名入口在刷新和迁移后保留.
 - 域名节点支持受信任 TLS: Caddy 签发并续期, sing-box 热加载证书, 自建与静态入口统一校验证书.

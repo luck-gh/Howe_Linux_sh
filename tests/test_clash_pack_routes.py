@@ -3,6 +3,8 @@
 import contextlib
 import importlib.util
 import io
+import ipaddress
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -21,9 +23,10 @@ class PackRoutesTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.base = Path(temporary.name)
+        self.base = Path(temporary.name) / "clash"
         self.command("node-endpoint", "--init", "--server", "node.example.com")
         self.command("init")
+        self.command("ssh-direct", "--observed", "1.1.1.1", "--confirm", "1.1.1.1")
         self.command("defaults", "--exit-ip-show-enabled", "off", "--quality-check-enabled", "off")
         template = yaml.safe_load((ROOT / "ai_stack/doc/vps.yaml").read_text(encoding="utf-8"))
         template["rules"].insert(0, "DOMAIN,mirror.github.com,DIRECT")
@@ -82,7 +85,7 @@ class PackRoutesTests(unittest.TestCase):
         self.command("render", "--all")
         self.assertEqual(self.pack_routes(), {
             "ai": "static", "streaming": "speed", "dev": "speed",
-            "banking": "default", "social": "default", "ip": "static",
+            "banking": "default", "ip": "static",
             "direct": "direct", "windows": "direct",
         })
         config = self.config()
@@ -103,7 +106,7 @@ class PackRoutesTests(unittest.TestCase):
             "www.youtube.com": "高速", "rr1.googlevideo.com": "高速", "www.netflix.com": "高速",
             "api.github.com": "高速", "raw.githubusercontent.com": "高速", "notgithub.com": "代理",
             "grok.com": "静态IP", "gemini.google.com": "静态IP", "api.ipify.org": "静态IP",
-            "www.paypal.com": "代理", "x.com": "代理", "www.baidu.com": "DIRECT",
+            "www.paypal.com": "代理", "x.com": "高速", "www.baidu.com": "DIRECT",
             "mirror.github.com": "DIRECT", "adservice.github.com": "REJECT",
             "apps.apple.com": "代理", "www.apple.com": "DIRECT",
         }.items():
@@ -147,28 +150,69 @@ class PackRoutesTests(unittest.TestCase):
         self.command("pack-routes", "--name", "sample", "--set", "windows", "inherit")
         self.assertEqual(self.domain_target(self.config(), "download.windowsupdate.com"), "DIRECT")
 
-    def test_telegram_domain_and_networks_follow_social_and_preserve_default(self):
+    def literal_target(self, cfg, address):
+        ip = ipaddress.ip_address(address)
+        for rule in cfg["rules"]:
+            kind, value, *rest = rule.split(",")
+            if kind in ("IP-CIDR", "IP-CIDR6") and ip in ipaddress.ip_network(value, strict=False):
+                return rest[0]
+            if kind in ("GEOIP", "RULE-SET", "MATCH"):
+                break
+        self.fail("未命中明确的 Telegram 网段")
+
+    def assert_streaming(self, cfg, target):
+        for host in ("api.telegram.org", "telegram.dog", "cdn-telegram.org", "twitter.com", "www.x.com",
+                     "pbs.twimg.com", "fb.me", "facebook.net", "facebook.com", "instagram.com", "cdninstagram.com", "t.me", "telegram.me", "telegra.ph", "www.youtube.com"):
+            self.assertEqual(self.domain_target(cfg, host, require_domain_rule=True), target)
+        for kind, net in clash.TELEGRAM_IP_RULES:
+            ip = str(ipaddress.ip_network(net, strict=False).network_address + 1)
+            self.assertEqual(self.literal_target(cfg, ip), target)
+            self.assertEqual([r for r in cfg["rules"] if r.startswith(f"{kind},{net},")],
+                             [f"{kind},{net},{target},no-resolve"])
+
+    def test_streaming_includes_telegram_and_social_sites(self):
         self.add()
         self.command("render", "--all")
-        originals = self.config()["rules"]
-        self.assertIn("IP-CIDR,149.154.160.0/20,代理,no-resolve", originals)
-        self.command("pack-routes", "--name", "sample", "--set", "social", "speed")
+        self.assert_streaming(self.config(), "高速")
+        for option, target in (("default", "代理"), ("vps", "VPS 节点"),
+                               ("direct", "DIRECT"), ("inherit", "高速")):
+            self.command("pack-routes", "--name", "sample", "--set", "streaming", option)
+            self.assert_streaming(self.config(), target)
+        for host in ("telegram.example.test", "notfacebook.com", "wise.example.net", "openai.internal.test"):
+            self.assertEqual(self.domain_target(self.config(), host), "代理")
+
+    def test_explicit_streaming_static_and_unavailable_group(self):
+        self.enable_static()
+        self.add()
+        self.command("render", "--all")
+        self.command("pack-routes", "--set", "streaming", "static")
+        self.assert_streaming(self.config(), "静态IP")
+        self.command("edit", "sample", "--static-strategy", "off")
+        self.command("render", "--all")
+        self.assert_streaming(self.config(), "代理")
+
+    def test_custom_telegram_exceptions_keep_priority(self):
+        path = self.base / "template.yaml"
+        template = clash.load_yaml(path)
+        template["rules"][:0] = ["DOMAIN,api.telegram.org,代理",
+                                 "IP-CIDR,149.154.160.12/32,REJECT,no-resolve",
+                                 "IP-CIDR6,2001:67c:4e8::5/128,DIRECT,no-resolve"]
+        clash.dump_yaml(str(path), template)
+        self.add()
+        self.command("render", "--all")
         cfg = self.config()
-        self.assertEqual(self.domain_target(cfg, "api.telegram.org"), "高速")
-        self.assertEqual(self.domain_target(cfg, "t.me"), "高速")
-        for kind, net in clash.TELEGRAM_IP_RULES:
-            self.assertEqual([r for r in cfg["rules"] if r.startswith(f"{kind},{net},")],
-                             [f"{kind},{net},高速,no-resolve"])
-        self.command("pack-routes", "--name", "sample", "--set", "social", "inherit")
-        self.assertEqual(self.config()["rules"], originals)
+        self.assertEqual(self.domain_target(cfg, "api.telegram.org"), "代理")
+        self.assertEqual(self.literal_target(cfg, "149.154.160.12"), "REJECT")
+        self.assertEqual(self.literal_target(cfg, "2001:67c:4e8::5"), "DIRECT")
+        self.assertEqual(self.literal_target(cfg, "149.154.160.13"), "高速")
 
     def test_missing_speed_group_preserves_telegram_and_windows_default_paths(self):
         self.add("--speed-group", "off")
         self.command("render", "--all")
-        for pack in ("social", "windows"):
+        for pack in ("streaming", "windows"):
             self.command("pack-routes", "--name", "sample", "--set", pack, "speed")
         cfg = self.config()
-        self.assertIn("IP-CIDR,149.154.160.0/20,代理,no-resolve", cfg["rules"])
+        self.assert_streaming(cfg, "代理")
         self.assertEqual(self.domain_target(cfg, "download.windowsupdate.com"), "DIRECT")
         self.assertFalse(any(r.split(",")[-1] == "高速" or ",高速,no-resolve" in r for r in cfg["rules"]))
 
@@ -180,7 +224,7 @@ class PackRoutesTests(unittest.TestCase):
         clash.dump_yaml(str(path), template)
         self.add()
         self.command("render", "--all")
-        self.command("pack-routes", "--name", "sample", "--set", "social", "speed")
+        self.command("pack-routes", "--name", "sample", "--set", "streaming", "speed")
         cfg = self.config()
         self.assertEqual([r for r in cfg["rules"] if r.startswith("IP-CIDR,149.154.160.0/20,")],
                          [except_rule])
@@ -194,6 +238,9 @@ class PackRoutesTests(unittest.TestCase):
         self.assertNotIn("静态IP", groups)
         self.assertEqual(groups["高速"], ["VPS 节点"])
         self.assertEqual(self.domain_target(config, "gemini.google.com"), "代理")
+        for host in ("api.openai.com", "api.anthropic.com"):
+            self.assertEqual(self.domain_target(config, host, require_domain_rule=True), "代理")
+        self.assertFalse(any(",静态IP" in rule for rule in config["rules"]))
         self.assertEqual(self.domain_target(config, "api.github.com"), "高速")
 
     def test_development_downloads_follow_subscription_route(self):
@@ -257,6 +304,7 @@ class PackRoutesTests(unittest.TestCase):
             with self.subTest(args=args):
                 self.command(*args)
                 check_downloads()
+                self.assert_streaming(self.config(), "代理")
 
     def test_cli_writes_rerenders_and_restores_inheritance(self):
         self.enable_static()
@@ -308,11 +356,126 @@ class PackRoutesTests(unittest.TestCase):
         self.external_proxies.assert_not_called()
         self.geo_label.assert_not_called()
 
+    def save(self, view, routes, rules):
+        payload = dict(revision=view["revision"], pack_routes=routes, pack_rules=rules)
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
+            self.command("pack-routes", "--name", "sample", "--save")
+
+    def test_bulk_save_guards_metering_and_rejects_stale_snapshots(self):
+        self.add()
+        self.command("render", "--all")
+        base = str(self.base)
+        path = self.base / "subs.yaml"
+        defs, subs, named = clash.route_scope(base, "sample")
+        view = clash.route_view(base, defs, named)
+        named["usage"]["period_bytes"] = 777
+        clash.dump_yaml(str(path), {"subscriptions": subs, "port_meter": {"sequence": 27}})
+        self.save(view, {"ip": "vps"}, {"ip": ["S tools.example.org", "K lookup"]})
+        ledger = clash.load_yaml(path)
+        self.assertEqual(ledger["port_meter"]["sequence"], 27)
+        self.assertEqual(ledger["subscriptions"][0]["usage"]["period_bytes"], 777)
+        self.assertIn("DOMAIN-SUFFIX,tools.example.org,VPS 节点", self.config()["rules"])
+        before = (path.read_bytes(), self.output.read_bytes())
+        with self.assertRaisesRegex(SystemExit, "已变化"):
+            self.save(view, {}, {})
+        self.assertEqual(before, (path.read_bytes(), self.output.read_bytes()))
+        self.command("render", "--all")
+        self.assertEqual(ledger["port_meter"], clash.load_yaml(path)["port_meter"])
+        self.assertIn("DOMAIN-KEYWORD,lookup,VPS 节点", self.config()["rules"])
+
+    def test_bad_items_and_cross_pack_duplicates_leave_original_files(self):
+        self.add()
+        self.command("render", "--all")
+        base = str(self.base)
+        defs, _, named = clash.route_scope(base, "sample")
+        view = clash.route_view(base, defs, named)
+        path = self.base / "subs.yaml"
+        before = (path.read_bytes(), self.output.read_bytes())
+        for rules in (["D bad,host.com"], ["D https://example.com"], ["S example.com,REJECT"],
+                      ["K bad key"], ["S *.com"], ["D .a.org"], ["K e\n"], ["K -"], ["K x;whoami"],
+                      ["4 2001:db8::/48"], ["6 192.0.2.0/24"], ["4 192.0.2.1/24"], ["4 0.0.0.0/0"],
+                      ["4 10.0.0.0/8"], ["D my.vultr.com"], ["S sub.dmit.io"], ["4 1.1.1.1/32"],
+                      ["S TeLeGram.ORG"], ["K test", "K TEST"], ["4 91.108.4.0/24"], ["9 bad"]):
+            with self.subTest(rules=rules):
+                with self.assertRaises(SystemExit):
+                    self.save(view, {"ai": "speed"}, {"ai": rules})
+                self.assertEqual(before, (path.read_bytes(), self.output.read_bytes()))
+        with self.assertRaises(SystemExit):
+            self.save(view, {"ai": "external"}, {})
+        with self.assertRaises(SystemExit):
+            self.save(view, {"ai": "static"}, {})
+        self.assertEqual(before, (path.read_bytes(), self.output.read_bytes()))
+
+    def test_empty_and_custom_rules_survive_refresh_without_template_duplicates(self):
+        self.add()
+        self.command("render", "--all")
+        base = str(self.base)
+        defs, _, named = clash.route_scope(base, "sample")
+        view = clash.route_view(base, defs, named)
+        self.save(view, {"ai": "vps", "ip": "direct", "windows": "speed"}, {
+            "ai": ["D api.tools.example.com", "6 2001:db8:abcd::/48", "4 192.0.2.0/24"],
+            "ip": ["S tools.example.com", "K detect-ip"], "streaming": [], "windows": [],
+        })
+        for args in [("pack-routes", "--apply"), ("render", "--all")]:
+            self.command(*args)
+            cfg = self.config()
+            for host, group in (("api.tools.example.com", "VPS 节点"), ("www.tools.example.com", "DIRECT"),
+                                ("test-detect-ip.example.org", "DIRECT"), ("x.com", "代理"),
+                                ("www.youtube.com", "代理")):
+                self.assertEqual(self.domain_target(cfg, host), group)
+            self.assertEqual(self.literal_target(cfg, "192.0.2.38"), "VPS 节点")
+            self.assertEqual(self.literal_target(cfg, "2001:db8:abcd::9"), "VPS 节点")
+            self.assertFalse(any("windowsupdate.com," in r or "91.108." in r for r in cfg["rules"]))
+
+    def test_all_default_entries_and_fixed_direct_domains(self):
+        self.enable_static()
+        self.add()
+        self.command("render", "--all")
+        cfg = self.config()
+        self.assertEqual(len(cfg["rules"]), len(set(cfg["rules"])))
+        self.assertEqual(tuple(clash.PACK_DEFAULTS.values()),
+                         ("static", "speed", "speed", "default", "static", "direct", "direct"))
+        for key, items in clash.PACK_RULES.items():
+            target = clash.PACK_GROUPS.get(clash.PACK_DEFAULTS[key], "代理")
+            for item in items:
+                case, value = item.split()
+                if case in ("4", "6"):
+                    self.assertEqual(self.literal_target(cfg, ipaddress.ip_network(value)[1]), target)
+                else:
+                    for host in ((value, "x." + value) if case == "S" else (value,)):
+                        self.assertEqual(self.domain_target(cfg, host), target, host)
+        self.assertEqual(self.domain_target(cfg, "mirror.github.com"), "DIRECT")
+        for domain in clash.PROVIDER_SUFFIXES:
+            self.assertEqual(self.domain_target(cfg, "portal." + domain), "DIRECT")
+        for domain in clash.PROVIDER_HOSTS:
+            self.assertEqual(self.domain_target(cfg, domain), "DIRECT")
+            self.assertEqual(self.domain_target(cfg, "other." + domain), "代理")
+        for net in ("17.0.0.0/8", "100.64.0.0/10", "198.18.0.0/16", "224.0.0.0/4"):
+            self.assertNotIn(f"IP-CIDR,{net},DIRECT,no-resolve", cfg["rules"])
+        for net in clash.LOCAL_NETWORKS:
+            self.assertEqual(self.literal_target(cfg, ipaddress.ip_network(net)[0]), "DIRECT")
+        text = self.output.read_text(encoding="utf-8")
+        for key in clash.PACK_LABELS.values():
+            self.assertIn(key, text)
+        self.assertIn("# 高速 · 流媒体 → 高速", text)
+        self.assertIn("# 固定直连", text)
+
+    def test_legacy_custom_route_requires_explicit_review(self):
+        self.add()
+        self.command("render", "--all")
+        before = self.output.read_bytes()
+        subs = clash.read_subs(self.base)
+        subs[0]["pack_routes"] = {"social": "static", "streaming": "speed"}
+        clash.write_subs(self.base, subs)
+        with self.assertRaisesRegex(SystemExit, "social"):
+            self.command("pack-routes", "--apply")
+        self.assertEqual(self.output.read_bytes(), before)
+
     def test_unknown_or_invalid_cli_values_do_not_change_routes(self):
         self.add()
         self.command("render", "--all")
         before = self.output.read_bytes()
-        for arguments in (("--set", "unknown", "speed"), ("--set", "dev", "DIRECT"),
+        for arguments in (("--set", "social", "speed"), ("--set", "unknown", "speed"), ("--set", "dev", "DIRECT"),
                           ("--name", "missing", "--set", "dev", "static")):
             with self.subTest(arguments=arguments), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):

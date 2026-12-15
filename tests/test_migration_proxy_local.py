@@ -87,7 +87,10 @@ class ProxyLocalTests(unittest.TestCase):
         recovery.mkdir()
         (recovery / "manifest.json").write_text("{}")
         output = self.base / "local"
+        target = self.base / "target"
+        Path(str(target) + ".ssh-ipv4.yaml").write_text("address: 1.0.0.1\nnat: false\n")
         with ExitStack() as stack:
+            stack.enter_context(patch.object(proxy, "HOST_CLASH", target))
             stack.enter_context(patch.object(proxy, "verify", return_value={
                 "candidate_handoff_sha256": proxy.sha256(handoff),
             }))

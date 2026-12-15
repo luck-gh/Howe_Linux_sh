@@ -21,7 +21,8 @@ class DnsRoutingTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.base = Path(self.temp.name)
+        self.base = Path(self.temp.name) / "clash"
+        self.base.mkdir()
         self.path = self.base / "template.yaml"
         self.template = {
             "dns": {"enable": True, "listen": "127.0.0.1:1053", "enhanced-mode": "fake-ip",
@@ -82,6 +83,7 @@ class DnsRoutingTests(unittest.TestCase):
                 clash.HANDLERS[args.cmd](args)
         command("node-endpoint", "--init", "--server", "node.example.com", "--verify-cert")
         command("init")
+        command("ssh-direct", "--observed", "1.1.1.1", "--confirm", "1.1.1.1")
         command("defaults", "--exit-ip-show-enabled", "off")
         command("add", "synthetic", "--token", "synthetic-token", "--password", "synthetic-password")
         rendered_rules = []
