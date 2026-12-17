@@ -196,7 +196,7 @@ class NodeEndpointTests(unittest.TestCase):
         self.assertFalse((self.base / "template.yaml").exists())
         self.run_shell_setup("node.example.com\n", domain="new.example.com")
         template = yaml.safe_load((self.base / "template.yaml").read_text(encoding="utf-8"))
-        self.assertIn("DOMAIN,vps.new.example.com,DIRECT", template["rules"])
+        self.assertIn("DOMAIN-SUFFIX,new.example.com,DIRECT", template["rules"])
         self.assertNotIn("vps.old.example.com", template["dns"]["nameserver-policy"])
 
     @unittest.skipUnless(os.name == "posix", "首次安装 Shell 流程在 Linux 验证")
@@ -218,7 +218,8 @@ class NodeEndpointTests(unittest.TestCase):
     def test_shell_setup_sets_subscription_domain_in_rule_and_dns(self):
         self.run_shell_setup("node.example.com\n", domain="example.com", prefix="sub")
         template = yaml.safe_load((self.base / "template.yaml").read_text(encoding="utf-8"))
-        self.assertIn("DOMAIN,sub.example.com,DIRECT", template["rules"])
+        self.assertIn("DOMAIN-SUFFIX,example.com,DIRECT", template["rules"])
+        self.assertNotIn("DOMAIN,sub.example.com,DIRECT", template["rules"])
         self.assertNotIn("DOMAIN,YOUR_SUB_DOMAIN,DIRECT", template["rules"])
         policy = template["dns"]["nameserver-policy"]
         self.assertNotIn("YOUR_SUB_DOMAIN", policy)

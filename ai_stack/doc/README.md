@@ -13,6 +13,7 @@
 首次安装、恢复以及用户主动选择 `[7] 同步配置` 仍走完整初始化/部署与证书校验路径;
 保存编辑后的统计、限额执行和配置更新流程不变. 仓库更新不再因浏览菜单自动覆盖已安装的 Python 脚本.
 
+- **仅调整现有单份订阅的流量上限**时，在运行目录执行 `python3 -B clash_subs.py --base "$PWD" edit "$name" --traffic-gb 256`。先核对登记名、旧值和停用状态。该命令以 GiB 为单位，保留本期已用量、重置日和默认额度。提高仍在用的订阅额度后，从原地址核对 `Subscription-Userinfo` 的 `total`，等待后台刷新后再检查余额提示。此命令本身不执行限额阻断或解封。
 - **[3] 编辑订阅 → [r] 复位本期用量**：输入一个编号、用空格分隔多个编号，或选 **[a] 复位全部订阅**。确认后结清复位前的未入账流量，将所选订阅的本期用量清零，并重新读取管理列表。累计用量、到期日和每月重置日继续沿用，已过期订阅保持停用，共享计量通过共享账本处理。
 - **[3] 编辑订阅 → [d] 统一到期日**：输入 `YYYY-MM-DD`，核对当前全部订阅的新旧日期后确认。应用后重新读取管理列表，沿用各条订阅的端口、认证、流量额度和已用量。到期或超额的端口按原规则停用。
 
@@ -169,7 +170,7 @@ python3 ai_stack/doc/clash_subs.py --base /path/to/candidate-clash render --all
 | --- | --- | --- |
 | 一级 | `5 1` | 将 IP 检测改为高速，其他包保持原渠道 |
 | 一级 | `2 E` / `2 R` | 进入流媒体规则列表 / 恢复该包的渠道和规则 |
-| 二级 | `12 E` / `5 S telegram.org` | 编辑第 12 条 / 将第 5 条改为后缀匹配。已有相同规则时拒绝重复 |
+| 二级 | `12 E` / `5 S example.org` | 编辑第 12 条 / 将第 5 条改为后缀匹配。已有相同规则时拒绝重复 |
 | 二级 | `5 K` / `A S example.com` / `5 X` | 保留值改类型 / 增加后缀 / 删除第 5 条 |
 | 两级 | `R` | 一级恢复全部包的渠道和规则，二级只恢复当前包的规则列表。全局恢复内置值，单订阅恢复继承 |
 | 两级 | `S` / `0` | 统一保存全部暂存项 / 返回。二级返回时保留修改，一级有改动时须明确确认丢弃 |
@@ -180,11 +181,12 @@ D 为精确主机，S 为域名后缀，K 为关键词，4 和 6 分别为 IPv4 
 
 **首条命中与缺组处理**
 
-- Telegram 的域名、6 条 IPv4 与 3 条 IPv6 网段，Twitter/X、Facebook、Instagram 的网站与资源域名和 YouTube 共用流媒体渠道。未开通高速、已关闭或选择的组不存在时，流媒体回到本订阅主代理组。显式选择其他可用渠道时整个包一起切换。
+- Telegram 以 `K telegram` 及 6 条 IPv4、3 条 IPv6 网段跟随流媒体包，与 YouTube、Twitter/X、Facebook、Instagram 共用渠道。`t.me`、`telegra.ph`、`telesco.pe` 和 `tdesktop.com` 不含该关键词，按其他规则匹配。未开通高速、已关闭或选择的组不存在时，流媒体回到本订阅主代理组。显式选择其他可用渠道时整个包一起切换。
 - 缺组的订阅列出不可用渠道，编号固定。AI 和 IP 检测无静态组时按原模板处理，保留模板中 OpenAI、Anthropic 的主代理规则。支付与金融默认交给模板。国内服务与 Windows 选择默认时走主代理，目标组不可用时保留直连。开发下载端点的例外见下表。
-- 国内服务含豆包、DeepSeek、东方财富、天眼查及华住，东方财富覆盖 `eastmoney.com`、`eastmoneyfutures.com` 和 `dfcfw.com`。Windows 限于联网探测、更新及商店目录和下载端点，Office 与登录规则沿用模板。
+- 国内服务含豆包、DeepSeek、东方财富、天眼查及华住，东方财富使用 `K eastmoney` 和 `S dfcfw.com`。关键词匹配域名任意位置，包括无关域名中的同一字符串。Windows 限于联网探测、更新及商店目录和下载端点，Office 与登录规则沿用模板。
 - 「高速」默认选「VPS 节点」，拥有静态或外购组时可在组内选择。静态组的说明项使用 VPS 出口，实际使用静态出口时应保持原静态节点选中。仅更新规则不会改节点与组成员，说明项在下一次完整生成时更新。
 - 固定直连不计入包数。仅生成本机已核验的 SSH 公网 IPv4，另含服务商后缀 `dmit.io`、`bwh81.net`、`bandwagonhost.com`、`64clouds.com`，以及精确主机 [Vultr](https://my.vultr.com/)、[DigitalOcean](https://cloud.digitalocean.com/)、[Akamai Cloud](https://cloud.linode.com/)、[Hetzner](https://console.hetzner.com/)。
+- 固定直连覆盖六种远控工具的域名后缀。包括 [ToDesk](https://www.todesk.com/helpcenter/solo-63.html) 的 `todesk.com`、[向日葵](https://sunlogin.oray.com/news/51343.html) 的 `oray.com` 和 `oray.net`、[AnyDesk](https://support.anydesk.com/v1/docs/firewall) 的 `anydesk.com`、[TeamViewer](https://www.teamviewer.com/en/global/support/knowledge-base/teamviewer-remote/troubleshooting/ports-used-by-teamviewer/) 的 `teamviewer.com`、[RustDesk](https://github.com/rustdesk/hbb_common/blob/main/src/config.rs) 的 `rustdesk.com` 和 [RayLink](https://www.raylink.live/) 的 `raylink.live`。后缀匹配不会将 `autodesk.com` 或 `toray.com` 纳入。应用直接连接 IP、自建中继或其他域名时仍按原有规则处理。
 - 环回与私网保留 `127/8`、`10/8`、`172.16/12`、`192.168/16`、`::1/128`、`fc00::/7` 和 `fe80::/10`。移除整段 Apple、共享地址、Fake-IP 和组播直连。局域网发现只在指定组播目的和 UDP 端口保留 mDNS、LLMNR、SSDP。使用 [Tailscale 等共享地址组网](https://tailscale.com/docs/reference/reserved-ip-addresses) 时，先检查个人路由和必要的特定直连例外。
 - 订阅 YAML 的 `rules` 以注释分段。解析后按[首条命中](https://wiki.metacubex.one/config/rules/)执行，客户端规则页可搜索域名、网段和目标。客户端的个人前置规则仍可能先命中。刷新订阅不重新探测管理地址，首次安装和迁移先完成[本机登记](#每台服务器独立登记-ssh-入口)。
 
@@ -390,7 +392,9 @@ bash ai_stack/ai-stack-setup.sh clash-ssh
 
 ### 仅分流发布与恢复
 
-已有线上计量实现时使用 `ai_stack/clash_routes_release.py`。先对照管理仓库与运行目录内的生成、统计、下载三脚本。分别在两个原生成器上合并分流改动，再用运行版本对应的计量和下载程序隔离验证。发布入口只更新清单指定的管理脚本、两份独立候选生成器、主机登记和现有订阅的规则，不调用菜单 [7]，不替换计量、下载程序或重启服务。
+已有线上计量实现时使用 `ai_stack/clash_routes_release.py`。先对照管理仓库与运行目录内的生成、统计、下载三脚本。分别在两个原生成器上合并分流改动，再用运行版本对应的计量和下载程序隔离验证。发布入口更新清单指定的管理脚本、两份独立候选生成器、主机登记和现有订阅的规则，按需同步模板中的主域直连规则，不调用菜单 [7]，不替换计量、下载程序或重启服务。
+
+首装用安装时的 `DOMAIN` 生成主域及子域直连。已有模板默认不扩大直连范围。要从 `vps.example.com` 扩展到自有的 `example.com`，在下面的 `inputs` 数组中加入 `--direct-domain example.com`。预检要求完整站点与主域匹配，只替换模板中唯一对应的直连规则。DNS 解析策略、Caddy 核验及下载仍使用完整订阅主机。原模板有冲突时停止发布。回退会一并还原模板，保留后来修改的配额和新增用量。
 
 候选目录按发布脚本的 `CODE` 列表放文件，`runtime/clash_subs.py` 是保留现用计量的版本。独立核对后提供 JSON 清单。字段 `installed` 按 `CODE`、`PROTECTED` 和 `host` 记录当前文件的 SHA-256，未安装的新文件填 `null`。`candidates` 记录各候选文件摘要，`core` 记录已验证 Mihomo 的摘要。清单和备份只放私有目录。普通 SSH 直连场景必须同时匹配客户端已核实的数字入口、当前连接的服务端地址及本次公网探测。NAT 映射不使用这一自动发布路径。
 

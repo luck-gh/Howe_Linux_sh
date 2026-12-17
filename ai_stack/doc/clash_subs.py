@@ -99,6 +99,8 @@ TELEGRAM_IP_RULES = tuple(
     ("IP-CIDR6" if ":" in network else "IP-CIDR", network)
     for network in TELEGRAM_NETWORKS
 )
+REMOTE_SUFFIXES = ("todesk.com", "oray.com", "oray.net", "anydesk.com", "teamviewer.com",
+                   "rustdesk.com", "raylink.live")
 PROVIDER_SUFFIXES = ("dmit.io", "bwh81.net", "bandwagonhost.com", "64clouds.com")
 PROVIDER_HOSTS = ("my.vultr.com", "cloud.digitalocean.com", "cloud.linode.com", "console.hetzner.com")
 LOCAL_NETWORKS = ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
@@ -136,11 +138,10 @@ PACK_RULES = {
                   "netflix.com", "netflix.net", "nflxvideo.net", "nflximg.net", "nflximg.com",
                   "nflxso.net", "nflxext.com", "disneyplus.com", "disney-plus.net", "hulu.com",
                   "primevideo.com", "spotify.com", "scdn.co", "spotifycdn.com",
-                  "telegram.org", "t.me", "telegram.me", "telegra.ph", "telegram.dog", "telesco.pe",
-                  "tdesktop.com", "telegram-cdn.org", "cdn-telegram.org",
                   "twitter.com", "x.com", "t.co", "twimg.com", "twitterinc.com",
                   "facebook.com", "facebook.net", "fb.com", "fb.me", "fbcdn.net", "fbsbx.com",
                   "messenger.com", "instagram.com", "cdninstagram.com", "ig.me"),
+        "K telegram",
         *(("6 " if ":" in network else "4 ") + network for network in TELEGRAM_NETWORKS),
     ),
     "dev": (*suffixes("github.com", "githubusercontent.com", "githubassets.com", "ghcr.io",
@@ -150,8 +151,8 @@ PACK_RULES = {
     "ip": suffixes("ippure.com", "ipapi.co", "ipapi.com", "ip-api.com", "ipinfo.io", "myip.com",
                    "ip.sb", "ipify.org", "icanhazip.com", "ifconfig.me", "ipchaxun.com",
                    "whatismyip.com", "whatismyipaddress.com"),
-    "direct": suffixes("doubao.com", "deepseek.com", "eastmoney.com", "eastmoneyfutures.com",
-                       "dfcfw.com", "tianyancha.com", "huazhu.com", "hworld.com"),
+    "direct": (*suffixes("doubao.com", "deepseek.com"), "K eastmoney",
+               *suffixes("dfcfw.com", "tianyancha.com", "huazhu.com", "hworld.com")),
     "windows": ("D storeedgefd.dsx.mp.microsoft.com",
                 *suffixes("msftconnecttest.com", "windowsupdate.com", "update.microsoft.com",
                           "delivery.mp.microsoft.com", "displaycatalog.mp.microsoft.com")),
@@ -606,7 +607,7 @@ def parse_pack_rule(entry):
                     for label in labels)):
             raise ValueError("域名格式无效, 请去掉协议、路径和通配符")
         if (value in PROVIDER_HOSTS or
-                any(value == s or value.endswith("." + s) for s in PROVIDER_SUFFIXES)):
+                any(value == s or value.endswith("." + s) for s in PROVIDER_SUFFIXES + REMOTE_SUFFIXES)):
             raise ValueError("该域名已有固定直连规则")
     return f"{code} {value}"
 
@@ -714,11 +715,19 @@ def apply_pack_rules(tpl, sub, defs, has_static, address, with_speed):
     entries = resolve_pack_rules(sub, defs)
     fixed = fixed_rules(address)
     use_template = {key for key, channel in routes.items() if PACK_GROUPS.get(channel) not in available}
-    first, tail = template_parts(tpl.get("rules"), primary, fixed, use_template)
+    # 订阅主域由模板显式声明. 不从 DNS 或其他主机名猜测可直连的范围.
+    domains = [f"DOMAIN-SUFFIX,{suffix},DIRECT" for suffix in REMOTE_SUFFIXES]
+    for host in tpl.get("dns", {}).get("nameserver-policy", {}):
+        suffix = host.partition(".")[2]
+        rule = f"DOMAIN-SUFFIX,{suffix},DIRECT"
+        if "." in suffix and rule in tpl["rules"] and rule not in domains:
+            domains.append(rule)
+    first, tail = template_parts(tpl.get("rules"), primary, fixed + domains, use_template)
     reserved = {tuple(p.strip().lower() for p in r.split(",")[:2]) for r in first + tail}
     rules = _RuleLines()
     rules.section("固定直连 · 本机管理 / 服务商 / 本地网络", fixed)
     rules.section("模板 · 优先例外", first)
+    rules.section("固定直连 · 远程工具与订阅主域", domains)
     scheduled = []
     inherited = []
     suffixes = {item[2:] for rows in entries.values() for item in rows if item.startswith("S ")}

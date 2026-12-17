@@ -144,6 +144,41 @@ def approved_sources(args, paths):
     return candidates
 
 
+def subscription_host(tpl):
+    """按 DNS 中的完整站点核对已登记直连规则, 下载时始终使用完整主机名."""
+    rules = tpl["rules"]
+    hosts = []
+    for host, servers in tpl["dns"]["nameserver-policy"].items():
+        if servers != ["system"] or not re.fullmatch(r"[a-zA-Z0-9.-]+", host):
+            continue
+        domain = host.partition(".")[2]
+        if f"DOMAIN,{host},DIRECT" in rules or (
+                "." in domain and f"DOMAIN-SUFFIX,{domain},DIRECT" in rules):
+            hosts.append(host)
+    require(len(hosts) == 1, "原订阅站点不唯一")
+    return hosts[0]
+
+
+def set_direct_domain(path, domain):
+    """只改候选模板中用户指定且与订阅站点匹配的一条规则, 保留注释和 DNS."""
+    raw = path.read_bytes()
+    tpl = yaml.safe_load(raw)
+    host = subscription_host(tpl)
+    require(host.partition(".")[2] == domain and "." in domain
+            and all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", part)
+                    for part in domain.split(".")), "直连主域与原订阅站点不匹配")
+    old, new = f"DOMAIN,{host},DIRECT", f"DOMAIN-SUFFIX,{domain},DIRECT"
+    rules = tpl["rules"]
+    related = [r for r in rules if r.startswith((f"DOMAIN,{host},", f"DOMAIN-SUFFIX,{domain},"))]
+    if related == [new]:
+        return
+    require(related == [old] and raw.count(old.encode()) == 1, "原订阅直连规则缺失、重复或有手工例外")
+    rules[rules.index(old)] = new
+    candidate = raw.replace(old.encode(), new.encode())
+    require(yaml.safe_load(candidate) == tpl, "模板存在预期外改动")
+    path.write_bytes(candidate)
+
+
 def staged_files(args, paths, source, work, address):
     """在私有目录验证旧产物的来源, 再用新入口生成候选并复验幂等性."""
     stage = work / "clash"
@@ -169,6 +204,8 @@ def staged_files(args, paths, source, work, address):
         require(yaml.safe_load(paths[key].read_bytes())["rules"] == yaml.safe_load(test.read_bytes())["rules"],
                 "现有订阅含模板外修改，请先核对差异")
         shutil.copyfile(paths[key], test)
+    if args.direct_domain is not None:
+        set_direct_domain(stage / "template.yaml", args.direct_domain)
     runner[2] = source["runtime/clash_subs.py"]
     checked_run([*runner, "ssh-direct", "--observed", address, "--confirm", address], "候选主机登记或生成失败")
     snapshot = {key: digest(test) for key, test in outputs.items()}
@@ -177,7 +214,7 @@ def staged_files(args, paths, source, work, address):
     counts = [verify_output(paths[k], test, args.core, args.core_dir, True) for k, test in outputs.items()]
     print(f"CHECKED={len(counts)} STATIC={sum(r[0] for r in counts)} EXTERNAL={sum(r[1] for r in counts)} "
           f"CHANGED={sum(r[2] for r in counts)} MIHOMO=OK REPEAT=OK")
-    return {HOST: host, **source, **outputs}
+    return {HOST: host, "template.yaml": stage / "template.yaml", **source, **outputs}
 
 
 def backup_files(paths, candidates, root):
@@ -295,10 +332,7 @@ def rule_digest(doc):
 def subscription_hosts(base, caddy):
     # 迁移后 .env 主域和原订阅可能不同. 只允许原模板中的直连主机且与 Caddy 站点交叉匹配.
     tpl = yaml.safe_load(regular(base / "template.yaml").read_bytes())
-    policy = tpl["dns"]["nameserver-policy"]
-    hosts = [key for key in policy if f"DOMAIN,{key},DIRECT" in tpl["rules"]
-             and re.fullmatch(r"[a-zA-Z0-9.-]+", key)]
-    require(len(hosts) == 1, "原订阅站点不唯一")
+    hosts = [subscription_host(tpl)]
     # 同一实例可继续提供迁移前原域名和当前管理域名. 不跟随任何 HTTP 重定向.
     env = regular(base.parent / ".env").read_text()
     fields = {}
@@ -395,7 +429,9 @@ def verify_downloads(args):
         require(all(m in allowed for g in doc["proxy-groups"] for m in g.get("proxies", [])), "节点引用无效")
         summary = []
         for sample in ("youtube.com", "api.telegram.org", "91.108.5.1", "2001:b28:f23d::1",
-                       "x.com", "facebook.com", "instagram.com", "api.openai.com", "api.ipify.org"):
+                       "x.com", "facebook.com", "instagram.com", "api.openai.com", "api.ipify.org",
+                       "t.me", "eastmoneyfutures.com", "dfcfw.com", "todesk.com", "sunlogin.oray.com",
+                       hosts[0].partition(".")[2], hosts[0]):
             route = rule_target(doc, sample)
             summary.append(route if route in ("静态IP", "高速", "VPS 节点", "DIRECT", "模板", "代理") else "其他")
         print(f"SUB={i} SITES={len(hosts)} EXACT_HTTPS=OK HEADERS=OK GROUPS={len(groups)} RULES={len(doc['rules'])} "
@@ -410,6 +446,7 @@ def main():
     actions = parser.add_subparsers(dest="action", required=True)
     for name in ("check", "publish"):
         cmd = actions.add_parser(name, help="从标准输入接收已核实的 SSH IPv4")
+        cmd.add_argument("--direct-domain", help="将指定自有主域写入直连规则, 订阅和 DNS 仍用原主机")
         for option in ("source", "baseline", "core", "core-dir"):
             cmd.add_argument("--" + option, type=Path, required=True)
     for name in ("check-restore", "restore"):

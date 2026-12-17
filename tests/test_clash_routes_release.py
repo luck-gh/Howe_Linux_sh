@@ -122,6 +122,55 @@ class ReleaseTests(unittest.TestCase):
         caddy.write_text("old.example.test" + site + "vps.example.test" + site)
         self.assertEqual(release.subscription_hosts(self.base, caddy), ["old.example.test", "vps.example.test"])
 
+    def test_site_suffix_publish_rerender_and_restore(self):
+        template = self.base / "template.yaml"
+        template.write_text("# keep\n" + template.read_text().replace("YOUR_SUB_DOMAIN", "vps.example.test"))
+        self.run_gen("render", "--all")
+        before = template.read_bytes()
+        old = yaml.safe_load(self.output.read_bytes())
+        for value in ("test", "different.example.test", "example.test,REJECT", "vps.example.test"):
+            self.invoke("publish", *self.extra, "--direct-domain", value, fail=True)
+            self.assertEqual(template.read_bytes(), before)
+        options = [*self.extra, "--direct-domain", "example.test"]
+        self.assertIn("PUBLISHED=0", self.invoke("check", *options))
+        self.assertEqual(template.read_bytes(), before)
+        self.assertIn("OUTPUTS=1", self.invoke("publish", *options))
+        backup, = self.backups.glob("routes-before-*")
+        self.assertEqual(template.read_bytes(), before.replace(
+            b"DOMAIN,vps.example.test,DIRECT", b"DOMAIN-SUFFIX,example.test,DIRECT"))
+        self.assertEqual(release.subscription_host(yaml.safe_load(template.read_bytes())), "vps.example.test")
+        # 同一候选再次发布也必须审阅当前安装摘要. 旧清单不能越过检查.
+        self.invoke("publish", *options, fail=True)
+        plan = json.loads(self.manifest.read_bytes())
+        plan["installed"] = self.snapshot()
+        self.manifest.write_text(json.dumps(plan))
+        self.assertIn("PUBLISHED=0", self.invoke("publish", *options))
+        for args in (("pack-routes", "--apply"), ("render", "--all")):
+            self.run_gen(*args)
+            cfg = yaml.safe_load(self.output.read_bytes())
+            self.assertEqual(cfg["dns"], old["dns"])
+            self.assertNotIn("DOMAIN,vps.example.test,DIRECT", cfg["rules"])
+            self.assertEqual(cfg["rules"].count("DOMAIN-SUFFIX,example.test,DIRECT"), 1)
+            for host in ("vps.example.test", "example.test", "telegram.example.test"):
+                self.assertEqual(release.rule_target(cfg, host), "DIRECT")
+        self.run_gen("edit", "sample", "--traffic-gb", "256")
+        self.invoke("check-restore", backup.name)
+        self.invoke("restore", backup.name)
+        self.assertEqual(template.read_bytes(), before)
+        self.assertEqual(yaml.safe_load(self.output.read_bytes())["rules"], old["rules"])
+        self.assertEqual(yaml.safe_load((self.base / "subs.yaml").read_bytes())["subscriptions"][0]["traffic_gb"], 256)
+
+    def test_site_suffix_rejects_manual_policy_conflict(self):
+        template = self.base / "template.yaml"
+        original = template.read_text().replace("YOUR_SUB_DOMAIN", "vps.example.test")
+        tpl = yaml.safe_load(original)
+        tpl["rules"].insert(0, "DOMAIN-SUFFIX,example.test,REJECT")
+        template.write_text(yaml.safe_dump(tpl))
+        prior = template.read_bytes()
+        with self.assertRaisesRegex(ValueError, "手工例外"):
+            release.set_direct_domain(template, "example.test")
+        self.assertEqual(template.read_bytes(), prior)
+
     def test_unknown_baseline_address_drift_and_unowned_rule_abort(self):
         self.env["SSH_CONNECTION"] = "192.0.2.3 4321 9.9.9.9 22"
         self.invoke("publish", *self.extra, fail=True)

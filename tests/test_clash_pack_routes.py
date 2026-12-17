@@ -136,6 +136,46 @@ class PackRoutesTests(unittest.TestCase):
             self.assertEqual(config["rules"].count("DOMAIN-SUFFIX,windowsupdate.com,DIRECT"), 1)
             self.command("pack-routes", "--name", "sample", "--apply")
 
+    def test_remote_and_finance_routes_have_separate_scopes(self):
+        self.add()
+        self.command("render", "--all")
+        for target in ("DIRECT", "高速"):
+            cfg = self.config()
+            rules = cfg["rules"]
+            for suffix in ("todesk.com", "oray.com", "oray.net", "anydesk.com",
+                           "teamviewer.com", "rustdesk.com", "raylink.live"):
+                self.assertEqual(rules.count(f"DOMAIN-SUFFIX,{suffix},DIRECT"), 1)
+                for name in (suffix, "relay." + suffix):
+                    self.assertEqual(self.domain_target(cfg, name, require_domain_rule=True), "DIRECT")
+            for name in ("autodesk.com", "toray.com", "notraylink.live", "oray.net.example.org"):
+                self.assertEqual(self.domain_target(cfg, name), "代理")
+            for name in ("eastmoney.com", "quote.eastmoneyfutures.com", "test-eastmoney.example",
+                         "data.dfcfw.com"):
+                self.assertEqual(self.domain_target(cfg, name, require_domain_rule=True), target)
+            self.assertEqual([s for s in rules if "eastmoney" in s], [f"DOMAIN-KEYWORD,eastmoney,{target}"])
+            self.assertEqual(rules.count(f"DOMAIN-SUFFIX,dfcfw.com,{target}"), 1)
+            if target == "DIRECT":
+                self.command("pack-routes", "--name", "sample", "--set", "direct", "speed")
+
+    def test_site_suffix_and_exact_exceptions_survive_both_render_paths(self):
+        path = self.base / "template.yaml"
+        tpl = clash.load_yaml(path)
+        tpl["dns"]["nameserver-policy"] = {"vps.example.test": ["system"]}
+        tpl["rules"][:0] = ["DOMAIN-SUFFIX,example.test,DIRECT", "DOMAIN,manual.example.test,代理",
+                            "DOMAIN,blocked.todesk.com,REJECT"]
+        clash.dump_yaml(str(path), tpl)
+        self.add()
+        for args in (("render", "--all"), ("pack-routes", "--apply"), ("render", "--all")):
+            self.command(*args)
+            cfg = self.config()
+            self.assertEqual(cfg["dns"], tpl["dns"])
+            for name in ("example.test", "vps.example.test", "telegram.example.test", "x.y.example.test"):
+                self.assertEqual(self.domain_target(cfg, name, require_domain_rule=True), "DIRECT")
+            self.assertEqual(self.domain_target(cfg, "manual.example.test"), "代理")
+            self.assertEqual(self.domain_target(cfg, "blocked.todesk.com"), "REJECT")
+            self.assertEqual(self.domain_target(cfg, "notexample.test"), "代理")
+            self.assertEqual(cfg["rules"].count("DOMAIN-SUFFIX,example.test,DIRECT"), 1)
+
     def test_windows_override_does_not_route_office_or_login(self):
         self.add()
         self.command("render", "--all")
@@ -162,8 +202,13 @@ class PackRoutesTests(unittest.TestCase):
 
     def assert_streaming(self, cfg, target):
         for host in ("api.telegram.org", "telegram.dog", "cdn-telegram.org", "twitter.com", "www.x.com",
-                     "pbs.twimg.com", "fb.me", "facebook.net", "facebook.com", "instagram.com", "cdninstagram.com", "t.me", "telegram.me", "telegra.ph", "www.youtube.com"):
+                     "pbs.twimg.com", "fb.me", "facebook.net", "facebook.com", "instagram.com", "cdninstagram.com",
+                     "telegram.me", "telegram.example.test", "www.youtube.com"):
             self.assertEqual(self.domain_target(cfg, host, require_domain_rule=True), target)
+        self.assertEqual([r for r in cfg["rules"] if "telegram" in r],
+                         [f"DOMAIN-KEYWORD,telegram,{target}"])
+        for host in ("t.me", "telegra.ph", "telesco.pe", "tdesktop.com"):
+            self.assertEqual(self.domain_target(cfg, host), "代理")
         for kind, net in clash.TELEGRAM_IP_RULES:
             ip = str(ipaddress.ip_network(net, strict=False).network_address + 1)
             self.assertEqual(self.literal_target(cfg, ip), target)
@@ -178,7 +223,7 @@ class PackRoutesTests(unittest.TestCase):
                                ("direct", "DIRECT"), ("inherit", "高速")):
             self.command("pack-routes", "--name", "sample", "--set", "streaming", option)
             self.assert_streaming(self.config(), target)
-        for host in ("telegram.example.test", "notfacebook.com", "wise.example.net", "openai.internal.test"):
+        for host in ("notfacebook.com", "wise.example.net", "openai.internal.test"):
             self.assertEqual(self.domain_target(self.config(), host), "代理")
 
     def test_explicit_streaming_static_and_unavailable_group(self):
@@ -395,7 +440,7 @@ class PackRoutesTests(unittest.TestCase):
                       ["K bad key"], ["S *.com"], ["D .a.org"], ["K e\n"], ["K -"], ["K x;whoami"],
                       ["4 2001:db8::/48"], ["6 192.0.2.0/24"], ["4 192.0.2.1/24"], ["4 0.0.0.0/0"],
                       ["4 10.0.0.0/8"], ["D my.vultr.com"], ["S sub.dmit.io"], ["4 1.1.1.1/32"],
-                      ["S TeLeGram.ORG"], ["K test", "K TEST"], ["4 91.108.4.0/24"], ["9 bad"]):
+                      ["K TeLeGrAm"], ["S sub.todesk.com"], ["D api.oray.net"], ["K test", "K TEST"], ["4 91.108.4.0/24"], ["9 bad"]):
             with self.subTest(rules=rules):
                 with self.assertRaises(SystemExit):
                     self.save(view, {"ai": "speed"}, {"ai": rules})
@@ -421,7 +466,7 @@ class PackRoutesTests(unittest.TestCase):
             cfg = self.config()
             for host, group in (("api.tools.example.com", "VPS 节点"), ("www.tools.example.com", "DIRECT"),
                                 ("test-detect-ip.example.org", "DIRECT"), ("x.com", "代理"),
-                                ("www.youtube.com", "代理")):
+                                ("www.youtube.com", "代理"), ("api.telegram.org", "代理")):
                 self.assertEqual(self.domain_target(cfg, host), group)
             self.assertEqual(self.literal_target(cfg, "192.0.2.38"), "VPS 节点")
             self.assertEqual(self.literal_target(cfg, "2001:db8:abcd::9"), "VPS 节点")

@@ -356,7 +356,7 @@ _clash_menu_refresh
                          self.fixture.subscriptions)
         result, _ = self.fixture.run("_clash_menu_pack_routes", "1\nR\nS\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("DOMAIN-SUFFIX,telegram.org,高速", read_rules(0))
+        self.assertIn("DOMAIN-KEYWORD,telegram,高速", read_rules(0))
         self.assertNotIn("DOMAIN-SUFFIX,tmp.example.org,VPS 节点", read_rules(0))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "真实终端按键需要 Linux PTY")

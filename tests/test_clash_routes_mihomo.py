@@ -60,7 +60,11 @@ class MihomoTests(unittest.TestCase):
         self.run_cli("defaults", "--exit-ip-show-enabled", "off", "--quality-check-enabled", "off")
         (self.base / "nodes.yaml").write_text(yaml.safe_dump({"nodes": [
             {"name": "test", "sni": "node.example.test", "server": "node.example.test"}]}))
-        (self.base / "template.yaml").write_bytes((STACK / "doc/vps.yaml").read_bytes())
+        template = yaml.safe_load((STACK / "doc/vps.yaml").read_bytes())
+        template["dns"]["nameserver-policy"] = {"vps.example.test": ["system"]}
+        rules = template["rules"]
+        rules[rules.index("DOMAIN,YOUR_SUB_DOMAIN,DIRECT")] = "DOMAIN-SUFFIX,example.test,DIRECT"
+        (self.base / "template.yaml").write_text(yaml.safe_dump(template, allow_unicode=True))
         for index, flag in enumerate(("on", "off")):
             self.run_cli("add", f"sample{index}", "--token", f"sample{index}", "--port", str(13443 + index),
                          "--speed-group", flag, "--expire", "2099-12-31")
@@ -106,10 +110,16 @@ class MihomoTests(unittest.TestCase):
                 fake = dns_query(dns, "api.telegram.org")
                 time.sleep(0.2)
                 self.assertIn(ipaddress.ip_address(fake), ipaddress.ip_network("198.18.0.0/16"))
-                for host in (fake, "www.youtube.com", "telegram.org", "t.me", "www.facebook.com",
+                for host in (fake, "www.youtube.com", "telegram.org", "new-telegram.test", "www.facebook.com",
                              "x.com", "cdninstagram.com", "91.108.5.3", "2001:b28:f23d::1"):
                     self.probe(log, endpoint, host, 443, target)
-                for host in ("17.20.0.10", "100.100.0.1", "224.9.8.7"):
+                for host in ("example.test", "vps.example.test", "telegram.example.test",
+                             "eastmoneyfutures.com", "data.dfcfw.com", "remote.todesk.com",
+                             "sunlogin.oray.com", "remote.oray.net", "relay.net.anydesk.com",
+                             "router.teamviewer.com", "rs.rustdesk.com", "raylink.live"):
+                    self.probe(log, endpoint, host, 443, "DIRECT")
+                for host in ("t.me", "telegra.ph", "telesco.pe", "tdesktop.com", "autodesk.com",
+                             "toray.com", "17.20.0.10", "100.100.0.1", "224.9.8.7"):
                     self.probe(log, endpoint, host, 443, "代理")
                 for host, udp in (("224.0.0.251", 5353), ("224.0.0.252", 5355), ("239.255.255.250", 1900)):
                     self.probe(log, endpoint, host, udp, "DIRECT", udp=True)
@@ -134,7 +144,12 @@ class MihomoTests(unittest.TestCase):
                 client.sendall(b"test")
             for _ in range(175):
                 output = log.read_bytes()[tail:].decode(errors="replace")
-                if ("using " + target) in output:
+                # 隔离网络没有外部 DNS. 直连会记录命中的规则后才尝试解析.
+                if target == "DIRECT" and not udp:
+                    if any("dial DIRECT (match Domain" in line and f"--> {host}:{port} " in line
+                           for line in output.splitlines()):
+                        return
+                elif ("using " + target) in output:
                     return
                 time.sleep(0.04)
             self.fail(f"{host} 未命中 {target}，日志 {output[-850:]}")

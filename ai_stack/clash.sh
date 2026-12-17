@@ -168,7 +168,7 @@ PY
     local _sub_host=""
     [[ -z "$DOMAIN" ]] || _sub_host="${PREFIX_VPS}.${DOMAIN}"
     # 节点输入成功后才落模板; 取消首装时不留下绑定旧域名的半成品.
-    python3 - "$_repo_doc/vps.yaml" "$_dir/template.yaml" "$_sub_host" <<'PY' || return 1
+    python3 - "$_repo_doc/vps.yaml" "$_dir/template.yaml" "$_sub_host" "$DOMAIN" <<'PY' || return 1
 from pathlib import Path
 import sys
 import yaml
@@ -179,8 +179,11 @@ policy = template["dns"]["nameserver-policy"]
 subscription_dns = policy.pop("YOUR_SUB_DOMAIN")
 rule_index = template["rules"].index("DOMAIN,YOUR_SUB_DOMAIN,DIRECT")
 if host:
+    sys.path.insert(0, str(target.parent))
+    from clash_subs import parse_pack_rule
+    domain = parse_pack_rule(f"S {sys.argv[4]}").split()[1]
     policy[host] = subscription_dns
-    template["rules"][rule_index] = f"DOMAIN,{host},DIRECT"
+    template["rules"][rule_index] = f"DOMAIN-SUFFIX,{domain},DIRECT"
 else:
     del template["rules"][rule_index]
 temporary = target.with_suffix(".yaml.tmp")
